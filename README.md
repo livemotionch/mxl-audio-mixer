@@ -4,7 +4,9 @@
 > [LeeO86/mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer). It adds tally
 > over NMOS IS-07 (below, "Tally and audio-follows-video"): two IS-07 receivers per
 > input, and audio-follows-video on the tally of the input's Source, as the
-> Livemotion mxl-stack delivers it (lm-mxl-stack `docs/tally-is07.md`). Releases are
+> Livemotion mxl-stack delivers it (lm-mxl-stack `docs/tally-is07.md`), and for
+> audio-follows-video a transition time per mixer, equal-power fades and an AFV
+> choice per send (lm-mxl-stack `docs/audio-follows-video.md`). Releases are
 > tagged `vX.Y.Z-lm.N` and published as `ghcr.io/livemotionch/mxl-audio-mixer:X.Y.Z-lm.N`;
 > everything else is upstream's. The changes are offered upstream.
 
@@ -308,14 +310,54 @@ labels), as mxl-multiviewer and mxl-webrtc-monitor do. Messages of `TSL_SCREEN`
 to tally indexes (empty: the same number; with a map, unmapped displays are
 ignored). LH lit is on air, RH lit is on preview.
 
-A strip follows a tally index (`tally_index`). With `afv` (`{"enabled", "depth_db",
-"fade_in_ms", "fade_out_ms"}`, fades 0–10 000 ms, depth `"-inf"` … 0) it is open
-while its index is on air and at `depth_db` otherwise, also before any tally has
-arrived: a gain after its fader (post-fader sends and the outputs follow it,
-pre-fader sends do not), fading in and out without a plan swap. The UI proposes
-−∞, 100 ms and 500 ms when AFV is switched on. The console lights a strip red on
+A strip follows a tally index (`tally_index`). The console lights a strip red on
 air and green on preview (from IS-07 or TSL, as above). `GET /api/v1/tally` lists the
 lamps, the strips and the IS-07 inputs.
+
+### Audio-follows-video
+
+With `afv` (`{"enabled", "depth_db", "fade_in_ms", "fade_out_ms"}`, fades
+0–10 000 ms, depth `"-inf"` … 0) a strip is open while its tally is on air and at
+`depth_db` otherwise, also before any tally has arrived. Fades are control
+changes, never a plan swap.
+
+**Curve (Livemotion fork):** every AFV fade is equal power, with no setting. The
+strip has a position p from 0 (closed at −∞) to 1 (open); its AFV gain is
+sin(p·π/2). A fade in raises p, a fade out lowers it (from open it follows cos over
+time); closed at `depth_db` d means p = asin(10^(d/20))/(π/2). A tally change
+during a fade turns around from where it is, as does a change of the depth or of
+the transition time: there is no jump. (Upstream ramps the gain in a straight
+line: a show from upstream sounds the same here except for this curve.)
+
+**Transition time (Livemotion fork):** `afv_transition_ms` in the mix (the show,
+its export and history), 0–10 000 ms or `null`. Set, it is a *speed*: the time for
+the whole way 0 dB ↔ −∞, the same both ways, and the strips' `fade_in_ms` /
+`fade_out_ms` are ignored. A strip that closes only to −15 dB (11 % of the way)
+opens in 89 % of it; two strips that cross on a cut meet half-way. Unset, each
+fade takes the strip's `fade_in_ms` (opening) or `fade_out_ms` (closing), whatever
+its distance. `GET /api/v1/afv` answers `{"transition_ms": 200}` (or `null`),
+`PUT /api/v1/afv` with the same body sets it (live, a new mix revision; 400
+outside 0–10 000, for a non-integer or a missing `transition_ms`). The mix
+document (`GET /api/v1/mix`, the events socket's `mix`) always has the key
+`afv_transition_ms`, `null` while unset; a client tells by it that the mixer has
+the transition time. The UI service proposes 200 ms where none is set.
+
+**Which sends (Livemotion fork):** a send from a strip has `afv`: `"follow"` (it
+gets the strip's AFV gain wherever it taps, also pre-fader: a guest's N-1 that
+follows the camera), `"ignore"` (never, also post-fader: a recording or in-ear
+bus keeps the mic open) or nothing (the rule before: a tap after the fader stage
+follows, an earlier one does not). It is in the send's JSON only while set
+(`{"from": "vox", "to": "rec", "tap": "post-pan", …, "afv": "ignore"}`), set with
+`PUT /api/v1/sends/<from>/<to>` (`null` clears it); refused (400) on a send from a
+bus, which has no AFV. With AFV off on the strip it does nothing.
+
+What else carries the AFV gain: the strip's meter after the fader (and a
+`meter_tap` after it), its outputs and direct outs picked up after the fader,
+virtual outputs and keys from a tap after the fader, the VAD where it reads
+after the fader. Monitoring never: PFL, AFL and a control-room monitor of the
+strip hear it without AFV, so a closed mic can always be listened to. Nodes after
+the fader in the strip's chain run without it (the gain is applied where the
+signal is taken).
 
 ## Control room
 
@@ -1311,7 +1353,7 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | `GET`, `POST /api/v1/buses` | list, create (`format` required) |
 | `GET`, `PATCH`, `DELETE /api/v1/buses/<id>` | `name`, `format` (as strips), `fader_db`, `mute`, `chain`, `loudness`, `compensate`, `colour` (`""` clears it), `recall_safe`, `type` (`main`, `subgroup`, `aux`, `matrix`, `minus`), `subgroup`, `downmix_set` (`null`: the default preset), `meter_tap` (`null`: its output), `ramp_ms`; GET adds `chain_warnings`; delete removes its sends and output |
 | `GET /api/v1/sends` | every send |
-| `GET`, `PUT`, `DELETE /api/v1/sends/<from>/<to>` | create or change: `tap`, `gain_db`, `mute`, `phase`, `ramp_ms`, `pan` (`{azimuth_deg, spread_pct, divergence_pct, lfe_db}`, as `surround-pan`; a mono or stereo source into a 5.1, 7.1, 5.1.4 or 7.1.4 bus is panned in the send, a post-pan send then reads the strip before its panner; ignored otherwise; `null` removes it; refused on a send with `block_delay`) |
+| `GET`, `PUT`, `DELETE /api/v1/sends/<from>/<to>` | create or change: `tap`, `gain_db`, `mute`, `phase`, `ramp_ms`, `afv` (`"follow"`, `"ignore"`, `null` clears; sends from strips only; Livemotion fork, above, "Audio-follows-video"), `pan` (`{azimuth_deg, spread_pct, divergence_pct, lfe_db}`, as `surround-pan`; a mono or stereo source into a 5.1, 7.1, 5.1.4 or 7.1.4 bus is panned in the send, a post-pan send then reads the strip before its panner; ignored otherwise; `null` removes it; refused on a send with `block_delay`) |
 | `GET /api/v1/outputs`, `GET /api/v1/outputs/<signal>` | published outputs: format, channels, commit size, MXL flow id, NMOS sender id, blocks, commits, errors, commit lag |
 | `PUT`, `DELETE /api/v1/outputs/<signal>` | publish a bus or a strip (its direct out) (`{"format": …, "commit_samples": …, "tap": …}`, all optional; `tap`: where it is taken, default post-fader) or unpublish |
 | `GET /api/v1/taps` | the taps each strip and bus offers (for sends, keys, the analyser): `{"<signal>": ["input", …, {"after": "<node>"}]}` |
@@ -1374,6 +1416,7 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | `POST /api/v1/players/<id>/<action>` | `load` `{"clip", "play"?}`, `play`, `pause`, `stop`, `cue` `{"position_samples"}`, `fade` `{"ms"?}`, `loop` `{"on"}`, `unload`; answers the player after the DSP thread ran it (404 unknown player or clip, 409 nothing loaded) |
 | `GET`, `PUT /api/v1/carts` | `{"pages": [{"id", "name", "player", "keys": [{"clip", "player"} \| null, …]}]}`; PUT replaces all (400 unknown clip or player) |
 | `POST /api/v1/carts/<page>/keys/<index>/play` | play the key on its player (load and play; stop if it plays that clip): the player |
+| `GET`, `PUT /api/v1/afv` | `{"transition_ms": n \| null}`: the mix's AFV transition time, 0–10 000 ms, `null` unset (Livemotion fork; above, "Audio-follows-video") |
 | `GET /api/v1/tally` | the TSL settings, packets, every tally index's lamps (screen, display, LH, RH, label, age), the strips with a tally (index, input, on air, preview, AFV open, `tally_state`) and the inputs with an activated IS-07 tally receiver (`tally_state`) |
 | `GET /api/v1/inputs`, `GET /api/v1/inputs/<n>` | state (`unrouted`, `waiting`, `running`, `stalled`), flow, channels, delays, arrival lag, late/missing samples, re-opens; `sender_id` (from the IS-05 activation) and `connected_label`: the name of what is connected (the IS-04 sender label from the Query API v1.3, else the MXL flow's label; looked up off the control path when the route changes and every minute; a Query API that does not answer is retried with a backoff of 5 s to 1 min, meanwhile the last sender label stays) |
 | `PATCH /api/v1/inputs/<n>` | `{"label": …, "extra_delay": "auto" \| ms}`; `label` is the input's alias (`""`: back to "Input n"): strips that read only this input and still have the old alias as name take a new one |
@@ -1480,7 +1523,7 @@ routed through the API and its connected name),
 `tests/integration/room.sh` (a published monitor sample-exact with level, dim,
 cut, checks and the mute and solo of single channels; PFL on personal monitors
 that follow solo or not; PFL, AFL, interlock, solo-in-place; an input source; the
-oscillator with pink noise and a sweep), `tests/integration/tally.sh` (IS-07 with is07-kit: activation over IS-05, precedence over TSL, AFV open sample-exact, a lost link held, deactivation; TSL over UDP and TCP, screen filter, AFV open and
+oscillator with pink noise and a sweep), `tests/integration/tally.sh` (per-send AFV: a post-pan send set to `ignore` open and a pre-fader send set to `follow` closed through MXL; the transition time's API and speed; IS-07 with is07-kit: activation over IS-05, precedence over TSL, AFV open sample-exact, a lost link held, deactivation; TSL over UDP and TCP, screen filter, AFV open and
 closed sample-exact, its fade), `tests/integration/widgets.sh` (the widget contract
 and a framing check in headless Chrome from an allowed and a refused origin),
 `tests/integration/preview.sh` (MediaMTX built in and shared, monitors played over

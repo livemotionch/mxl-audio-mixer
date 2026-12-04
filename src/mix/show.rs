@@ -578,6 +578,7 @@ mod tests {
                 phase: false,
                 block_delay: false,
                 pan: None,
+                afv: None,
             });
         }
         m

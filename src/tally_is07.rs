@@ -266,6 +266,22 @@ pub fn afv_gain(s: &Strip, tally: TallyState) -> Option<f32> {
     })
 }
 
+/// The AFV target position of a strip with AFV on (D340): 1 while its tally
+/// is on air (Program), the position of its depth otherwise; `None` with AFV
+/// off. The gain is sin(p·π/2), so this is [`afv_gain`] as a position.
+pub fn afv_position(s: &Strip, tally: TallyState) -> Option<f32> {
+    // AFV does not act on a player strip (D333).
+    if s.reads_player() {
+        return None;
+    }
+    let a = s.afv.filter(|a| a.enabled)?;
+    Some(if tally.program {
+        1.0
+    } else {
+        a.closed_position()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

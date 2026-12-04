@@ -76,6 +76,15 @@ pub enum Command {
         len: u8,
         ramp: u32,
     },
+    /// Ramp position node `node` (audio-follows-video) to `value`: over `ramp`
+    /// samples, or with `speed` at `ramp` samples for the whole way 0 ↔ 1
+    /// (the ramp takes its share of it, from where the node is).
+    Position {
+        node: NodeId,
+        value: f32,
+        ramp: u32,
+        speed: bool,
+    },
     /// Write output slot `slot` with this writer from the next block on.
     SetOutput {
         slot: usize,
@@ -417,6 +426,16 @@ impl Engine {
             index: index as u16,
             value,
             ramp,
+        });
+    }
+
+    /// Ramp position node `node` to `value` (see [`Command::Position`]).
+    pub fn position(&mut self, node: NodeId, value: f32, ramp: u32, speed: bool) {
+        self.send(Command::Position {
+            node,
+            value,
+            ramp,
+            speed,
         });
     }
 

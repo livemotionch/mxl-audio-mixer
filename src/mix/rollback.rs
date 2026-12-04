@@ -175,6 +175,13 @@ fn chains(v: &mut Value, mut each: impl FnMut(&mut Value)) {
 /// The mix as it is written: loadable by 1.5.1 with the same outputs.
 pub fn for_saving(mix: &Mix) -> Value {
     let mut v = serde_json::to_value(mix).unwrap_or_default();
+    // The fork's AFV transition time (D339) only while set: an unset one
+    // writes the file as before.
+    if mix.afv_transition_ms.is_none() {
+        if let Some(o) = v.as_object_mut() {
+            o.remove("afv_transition_ms");
+        }
+    }
     for (k, s) in mix.sends.iter().enumerate() {
         rewrite(mix, &s.from, &mut v["sends"][k], "tap", None);
     }

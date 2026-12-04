@@ -536,6 +536,20 @@ pub(super) fn run(
                         p.set_param(node, &values[..len as usize], ramp);
                     }
                 }
+                Command::Position {
+                    node,
+                    value,
+                    ramp,
+                    speed,
+                } => {
+                    if let Some(p) = plan.as_mut() {
+                        if speed {
+                            p.set_param_speed(node, &[value], ramp);
+                        } else {
+                            p.set_param(node, &[value], ramp);
+                        }
+                    }
+                }
                 Command::SetOutput { slot, mut output } => {
                     if let Some(s) = outputs.get_mut(slot) {
                         // Its first index comes from the first block's offset.
