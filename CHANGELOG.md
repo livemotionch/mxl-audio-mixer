@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.7.3-lm.1 (Livemotion fork, 2026-12-04)
+
+- Tally over NMOS IS-07 (lm-mxl-stack `docs/tally-is07.md`, phase 4). Every input has two boolean IS-07 receivers on the WebSocket transport: `Input {n} Tally Program` / `Input {n} Tally Preview` (renamed with the input, as its audio receiver), described `MXL audio input {n} Tally Program` / `… Preview`. Activated over IS-05 (`connection_uri`, `ext_is_07_source_id`, …), the mixer subscribes to the source on its WebSocket (mxl-nmos v0.2.0-lm.1, feature `events`, replacing LeeO86/mxl-nmos v0.1.1). No new port (3343 stays reserved, unused).
+- Audio-follows-video follows the tally of the strip's input (its first input of the active input set) while one of the input's tally receivers is activated: Program opens it. The strip's TSL `tally_index` is ignored then; TSL stays for the mixer without the stack. AFV settings unchanged.
+- A lost IS-07 link holds the last state (D58), shown as `link: "lost"`, "LOST" on the strip and in the NMOS tab; re-activated to another source, a strip starts off.
+- `GET /api/v1/tally` and the status: per strip `input` and `tally_state {program, preview, link: ok|lost|none, path: is07|tsl|none}`, per input with an activated receiver `tally_state`; `on_air`/`preview` are the tally the strip acts on. Metric `mxl_audio_mixer_tally_latency_seconds` (histogram, receipt − `creation_timestamp`).
+- The web console: AFV can be switched on with an IS-07 tally (no tally index needed); the NMOS tab lists the IS-07 tally per input.
+- Image `ghcr.io/livemotionch/mxl-audio-mixer:1.7.3-lm.1` (the publish workflow names the image after the repository owner; `-lm.N` tags push only that tag). CI also runs on `lm/**` branches and installs is07-kit for `tests/integration/tally.sh`.
+
 ## 1.7.3 (2026-12-03)
 
 - A late input block is concealed instead of dropped to a held value. Before, a block that was not there at its read (the source late, beyond the automatic delay) held the last sample and faded it out over 10 ms, and the audio after it came back with a step: a short dropout with a click. Now the gap plays the last block read back and forth (reversed from its end, then forwards, so it joins without a jump) while the same 10 ms fade-out runs, and the next block cross-fades from it over 1 ms. A single late 2 ms block is barely audible; a longer gap still fades out. The counters are unchanged (`input_late_samples_total`, `input_missing_samples_total` count the concealed samples). The automatic delay is unchanged.

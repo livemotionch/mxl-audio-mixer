@@ -68,6 +68,22 @@ const confirm = (i) => act(() => api.post(`/api/v1/inputs/${i.input}/delay/confi
   </div>
 
   <div class="panel">
+    <h3>Tally (IS-07)</h3>
+    <table v-if="tally && Object.keys(tally.inputs || {}).length">
+      <thead><tr><th class="num">Input</th><th>On air</th><th>Preview</th><th>Link</th></tr></thead>
+      <tbody>
+        <tr v-for="(t, i) in tally.inputs" :key="i">
+          <td class="num">{{ i }}</td>
+          <td><span class="lamp" :class="{ c1: t.tally_state.program }"></span></td>
+          <td><span class="lamp" :class="{ c2: t.tally_state.preview }"></span></td>
+          <td><Pill :text="t.tally_state.link === 'lost' ? 'tally lost (held)' : 'ok'" :kind="t.tally_state.link === 'lost' ? 'bad' : 'ok'" /></td>
+        </tr>
+      </tbody>
+    </table>
+    <p v-else class="note" style="margin: 0">No IS-07 tally receiver is connected. Every input has two (<code>MXL audio input n Tally Program</code> / <code>Preview</code>); a controller connects them over IS-05 to the tally of the Source the input carries. While they are connected, the input's strips follow them and ignore TSL.</p>
+  </div>
+
+  <div class="panel">
     <h3>Tally (TSL UMD 5.0)</h3>
     <template v-if="tally?.enabled">
       <dl class="kv">

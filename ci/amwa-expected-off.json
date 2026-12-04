@@ -113,6 +113,10 @@
       "state": "Test Disabled",
       "reason": "DNS-SD is off (platform default)"
     },
+    "test_19": {
+      "state": "Fail",
+      "reason": "Livemotion fork: the IS-07 tally receivers (WebSocket transport) have interface_bindings [] as lm-mxl-stack docs/tally-is07.md §4.2.1 and mxl-nmos v0.2.0-lm.1 define them; AMWA wants every receiver bound to a Node interface (to be fixed in mxl-nmos)"
+    },
     "test_21": {
       "state": "Test Disabled",
       "reason": "DNS-SD is off (platform default)"
@@ -223,19 +227,7 @@
       "state": "Could Not Test",
       "reason": "MXL senders/receivers are tested by BCP-007-03-01"
     },
-    "test_12": {
-      "state": "Could Not Test",
-      "reason": "MXL senders/receivers are tested by BCP-007-03-01"
-    },
-    "test_12_02": {
-      "state": "Could Not Test",
-      "reason": "MXL senders/receivers are tested by BCP-007-03-01"
-    },
     "test_15": {
-      "state": "Could Not Test",
-      "reason": "MXL senders/receivers are tested by BCP-007-03-01"
-    },
-    "test_16": {
       "state": "Could Not Test",
       "reason": "MXL senders/receivers are tested by BCP-007-03-01"
     },

@@ -1,5 +1,13 @@
 # mxl-audio-mixer
 
+> **This is the Livemotion fork** (`livemotionch/mxl-audio-mixer`) of
+> [LeeO86/mxl-audio-mixer](https://github.com/LeeO86/mxl-audio-mixer). It adds tally
+> over NMOS IS-07 (below, "Tally and audio-follows-video"): two IS-07 receivers per
+> input, and audio-follows-video on the tally of the input's Source, as the
+> Livemotion mxl-stack delivers it (lm-mxl-stack `docs/tally-is07.md`). Releases are
+> tagged `vX.Y.Z-lm.N` and published as `ghcr.io/livemotionch/mxl-audio-mixer:X.Y.Z-lm.N`;
+> everything else is upstream's. The changes are offered upstream.
+
 A broadcast audio engine on MXL, in Rust: a freely routable audio matrix, channel
 strips, broadcast DSP, loudness, a control room, VCAs and master/slave operation.
 The contract is [`SPECIFICATION.md`](SPECIFICATION.md); decisions, deviations and
@@ -245,6 +253,54 @@ for the feedback (by default the port of the same name):
 
 ## Tally and audio-follows-video
 
+### IS-07 (Livemotion fork)
+
+Every input has two boolean NMOS IS-07 receivers on the WebSocket transport, next
+to its audio receiver: **Program** and **Preview**. They are registered as
+
+| | label (renamed with the input) | description (stays) | key |
+| --- | --- | --- | --- |
+| Program | `Input {n} Tally Program`, `<input label> Tally Program` | `MXL audio input {n} Tally Program` | `in-{n}-tally-program` |
+| Preview | `Input {n} Tally Preview`, `<input label> Tally Preview` | `MXL audio input {n} Tally Preview` | `in-{n}-tally-preview` |
+
+(`format: urn:x-nmos:format:data`, `caps: {"media_types": ["application/json"],
+"event_types": ["boolean"]}`; IS-05 constraints `connection_uri`,
+`connection_authorization`, `ext_is_07_source_id`, `ext_is_07_rest_api_url`). A
+controller (the Livemotion stack's orchestrator) connects them over IS-05 to the
+`<Source> Program` / `<Source> Preview` IS-07 sources of the Source the input
+carries. On activation the mixer opens a WebSocket to `connection_uri` (one per
+URI, every subscription on it), subscribes, sends `health` every 5 s and reads
+the `state` messages ([`nmos-events`](https://github.com/livemotionch/mxl-nmos)).
+The receivers need no listening port; IS-07 connections are not saved over a
+restart (the controller activates them again).
+
+A strip follows **the tally of its input** (the first input its active input set
+reads, B5) while one of that input's tally receivers is activated: Program is on
+air (AFV opens), Preview lights it green. Its `tally_index` (TSL) is then
+ignored; deactivated, the strip follows its TSL index again. A *lost* link (no
+message for 12 s, or the WebSocket fails; reconnects with a back-off of 1–5 s)
+holds the last state, as TSL does (D58), and is shown (`link: "lost"`, "LOST" on
+the strip, the NMOS tab). Re-activated to another source, the strip is off until
+that source's state arrives. To make a strip follow another picture (a mic
+following a camera), connect its input's tally receivers to that Source.
+
+`GET /api/v1/tally` and the status (`tally.state`) give per strip that has a tally
+`tally_state` and per input with an activated receiver its `tally_state`:
+
+```json
+{"strips": {"vox": {"index": 3, "input": 1, "on_air": true, "preview": false,
+                    "afv": true, "afv_open": true,
+                    "tally_state": {"program": true, "preview": false, "link": "ok", "path": "is07"}}},
+ "inputs": {"1": {"tally_state": {"program": true, "preview": false, "link": "ok", "path": "is07"}}}}
+```
+
+`path` is `is07`, `tsl` (the strip's `tally_index`; `link` `ok` once that index
+was received, else `none`) or `none`. `on_air`/`preview` are the tally the strip
+acts on. The metric `mxl_audio_mixer_tally_latency_seconds` (histogram) is
+receipt − `creation_timestamp` of every IS-07 state received.
+
+### TSL UMD 5.0
+
 With `TSL_ENABLE=true` the mixer receives TSL UMD 5.0 from the platform's tally
 calculator on `TSL_UDP_PORT` and `TSL_TCP_PORT` (TCP with DLE/STX framing; UTF-16
 labels), as mxl-multiviewer and mxl-webrtc-monitor do. Messages of `TSL_SCREEN`
@@ -258,7 +314,8 @@ while its index is on air and at `depth_db` otherwise, also before any tally has
 arrived: a gain after its fader (post-fader sends and the outputs follow it,
 pre-fader sends do not), fading in and out without a plan swap. The UI proposes
 −∞, 100 ms and 500 ms when AFV is switched on. The console lights a strip red on
-air and green on preview. `GET /api/v1/tally` lists the lamps and the strips.
+air and green on preview (from IS-07 or TSL, as above). `GET /api/v1/tally` lists the
+lamps, the strips and the IS-07 inputs.
 
 ## Control room
 
@@ -459,7 +516,7 @@ token.
 | --- | --- | --- |
 | `HOST_ID` | the host name | Instance name; the default node label and the start of the default NMOS seed. |
 | `WEB_PORT` | 8190 | Port of the web UI, the API, /livez, /readyz and /metrics. 1.0.0 used 8160. |
-| `NMOS_PORT` | 3342 | Port of the IS-04 Node API and the IS-05 Connection API. The next port (3343) is reserved for IS-07 events; not opened in this release. 1.0.0 used 3312. |
+| `NMOS_PORT` | 3342 | Port of the IS-04 Node API and the IS-05 Connection API. The next port (3343) stays reserved for IS-07 events and is not opened: the IS-07 tally receivers (Livemotion fork) are WebSocket clients and need no listening port. 1.0.0 used 3312. |
 | `NMOS_SEED` | <HOST_ID>-mixer | Seed of every NMOS id, the output domain id and the MXL flow ids (UUIDv5). |
 | `NMOS_LABEL` | <HOST_ID> | Node label; the Device is "<label> Audio Mixer". |
 | `NMOS_TAGS` | {} | JSON object of tag name to string arrays, on the Node and the Device. |
@@ -1177,7 +1234,7 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | Port | Default | |
 | --- | --- | --- |
 | `WEB_PORT` | 8190 | web UI, API, events WebSocket, probes, metrics |
-| `NMOS_PORT` | 3342 | IS-04 Node API, IS-05 Connection API (3343 is reserved for IS-07 events; not opened in this release) |
+| `NMOS_PORT` | 3342 | IS-04 Node API, IS-05 Connection API (3343 is reserved for IS-07 events, not opened: the IS-07 tally receivers only connect out, to the `connection_uri` they are activated with) |
 | `TSL_UDP_PORT` (udp) | 8910 | TSL UMD 5.0 tally, only with `TSL_ENABLE=true` |
 | `TSL_TCP_PORT` (tcp) | 8911 | TSL UMD 5.0 tally (DLE/STX framing), only with `TSL_ENABLE=true` |
 | `MEDIAMTX_RTSP_PORT` | 8954 | the built-in MediaMTX's RTSP, on 127.0.0.1 (without `PREVIEW_PUBLISH_URL`) |
@@ -1265,7 +1322,7 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | `DELETE /api/v1/talkback/talk/<mic>`, `DELETE /api/v1/talkback/talk` | stop a mic, or every mic |
 | `POST /api/v1/talkback/browser`, `DELETE …/browser/<id>` | `{"client"}`: this browser's microphone is on (repeat within 30 s); answers `{"id", "path", "whip_url", "whip_port"}` |
 | `GET`, `PUT`, `DELETE /api/v1/listen-back` | `{"destination"}` (its return) or `{"source"}` |
-| `GET /api/v1/tally` | the TSL settings, packets, every tally index's lamps (screen, display, LH, RH, label, age) and the strips that follow one (on air, preview, AFV open) |
+| `GET /api/v1/tally` | the TSL settings, packets, every tally index's lamps (screen, display, LH, RH, label, age), the strips with a tally (index, input, on air, preview, AFV open, `tally_state`) and the inputs with an activated IS-07 tally receiver (`tally_state`) |
 | `GET /api/v1/inputs`, `GET /api/v1/inputs/<n>` | state (`unrouted`, `waiting`, `running`, `stalled`), flow, channels, delays, arrival lag, late/missing samples, re-opens; `sender_id` (from the IS-05 activation) and `connected_label`: the name of what is connected (the IS-04 sender label from the Query API v1.3, else the MXL flow's label; looked up off the control path when the route changes and every minute; a Query API that does not answer is retried with a backoff of 5 s to 1 min, meanwhile the last sender label stays) |
 | `PATCH /api/v1/inputs/<n>` | `{"label": …, "extra_delay": "auto" \| ms}`; `label` is the input's alias (`""`: back to "Input n"): strips that read only this input and still have the old alias as name take a new one |
 | `PUT /api/v1/inputs/<n>/route` | `{"flow_id", "domain_id", "sender_id"?}` or `{"flow_id": null}`: routes (or disconnects) the input through its own IS-05 receiver |
@@ -1273,7 +1330,7 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | `GET /api/v1/virtual-outputs`, `GET /api/v1/virtual-outputs/<n>` | `<n>`: the slot number or the key. The virtual outputs: `slot`, `id`, `key`, `signal`, `label`, `format`, `source`, `nmos_sender_id`, `mxl_flow_id`, `running`, `errors`, `commit_lag_ms`, `write_delay_ms` (also in `GET /api/v1/status`) |
 | `PUT /api/v1/virtual-outputs/<n>`, `DELETE …/<n>` | `{"source": <source> \| null}`: what feeds it (above); DELETE: silence. 404 for a slot above `MIXER_OUTPUT_FLOWS`, 400 for a source that does not exist |
 | `POST /api/v1/inputs/<n>/delay/confirm` | apply a proposed automatic delay |
-| `/x-nmos/…` on `NMOS_PORT` | IS-04 v1.3, IS-05 v1.2, BCP-007-03 ([mxl-nmos](https://github.com/LeeO86/mxl-nmos) v0.1.1) |
+| `/x-nmos/…` on `NMOS_PORT` | IS-04 v1.3, IS-05 v1.2, BCP-007-03, IS-07 event receivers over WebSocket ([mxl-nmos](https://github.com/livemotionch/mxl-nmos), Livemotion fork, v0.2.0-lm.1) |
 
 ### Live updates
 
@@ -1309,7 +1366,7 @@ the control engine did not get), `signals`,
 `output_write_delay_ms{output}` (the read offset a reader of the output needs at least),
 `virtual_output_routed{slot,output,label}` (`output`: key or slot; 1 with a source, 0 silent), `loudness_lufs{signal,window}` (window
 `momentary`, `short-term`, `integrated`), `true_peak_dbtp{signal}`,
-`timing_trusted`, `tally_packets_total`, `vad_active{signal}`, `preview_state{path}` (0 idle, 1
+`timing_trusted`, `tally_packets_total`, `tally_latency_seconds` (histogram: IS-07 receipt − `creation_timestamp`), `vad_active{signal}`, `preview_state{path}` (0 idle, 1
 connecting, 2 publishing), `preview_readers{path}`, `preview_child_restarts_total`,
 and per input: `input_state`,
 `input_lag_ms`, `input_arrival_lag_ms` (quantiles 0.5, 0.99, 0.999),
@@ -1367,7 +1424,7 @@ routed through the API and its connected name),
 `tests/integration/room.sh` (a published monitor sample-exact with level, dim,
 cut, checks and the mute and solo of single channels; PFL on personal monitors
 that follow solo or not; PFL, AFL, interlock, solo-in-place; an input source; the
-oscillator with pink noise and a sweep), `tests/integration/tally.sh` (TSL over UDP and TCP, screen filter, AFV open and
+oscillator with pink noise and a sweep), `tests/integration/tally.sh` (IS-07 with is07-kit: activation over IS-05, precedence over TSL, AFV open sample-exact, a lost link held, deactivation; TSL over UDP and TCP, screen filter, AFV open and
 closed sample-exact, its fade), `tests/integration/widgets.sh` (the widget contract
 and a framing check in headless Chrome from an allowed and a refused origin),
 `tests/integration/preview.sh` (MediaMTX built in and shared, monitors played over

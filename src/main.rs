@@ -246,12 +246,17 @@ async fn run(mut config: Config) -> ExitCode {
     let (route_tx, mut route_rx) = tokio::sync::mpsc::unbounded_channel::<RouteRequest>();
     // The control side, once it exists: IS-05 activations are checked against it (D1).
     let loop_check = Arc::new(std::sync::OnceLock::new());
+    // IS-07 tally (Livemotion fork): the node subscribes the inputs' tally
+    // receivers on their IS-05 activations; the changes go to the control side.
+    let events = nmos_events::EventsClient::new();
+    let mut tally_changes = events.changes();
     let node = match nmos::build(
         &config,
         &configs,
         route_tx,
         connections_path.clone(),
         loop_check.clone(),
+        events.clone(),
     ) {
         Ok(node) => node,
         Err(e) => return abort(created, &config, EX_CONFIG, format!("NMOS: {e}")),
@@ -334,6 +339,29 @@ async fn run(mut config: Config) -> ExitCode {
     let changes = control.changes.clone();
     let control = Arc::new(Mutex::new(control));
     let _ = loop_check.set(control.clone());
+    let is07_control = control.clone();
+    tokio::spawn(async move {
+        use tokio::sync::broadcast::error::RecvError;
+        loop {
+            match tally_changes.recv().await {
+                Ok((key, state)) => is07_control
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .is07_change(&key, &state),
+                // Missed changes: read every tally receiver's state again.
+                Err(RecvError::Lagged(_)) => {
+                    let mut c = is07_control.lock().unwrap_or_else(|e| e.into_inner());
+                    for i in 0..c.inputs.len() {
+                        for kind in nmos::TallyKind::ALL {
+                            let key = nmos::tally_key(i, kind);
+                            c.is07_change(&key, &events.state(&key));
+                        }
+                    }
+                }
+                Err(RecvError::Closed) => break,
+            }
+        }
+    });
     let link_peers = Arc::new(tokio::sync::Mutex::new(
         mxl_audio_mixer::link::Peers::default(),
     ));

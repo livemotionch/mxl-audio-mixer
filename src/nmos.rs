@@ -1,11 +1,15 @@
-//! The NMOS node (`mxl-nmos`, §3.1): one Device and `MIXER_INPUT_FLOWS` audio
-//! receivers. The senders of published outputs are in [`crate::outputs`].
+//! The NMOS node (`mxl-nmos`, §3.1): one Device, `MIXER_INPUT_FLOWS` audio
+//! receivers and per input two IS-07 tally receivers (Program, Preview; the
+//! Livemotion fork, `docs/tally-is07.md` there). The senders of published
+//! outputs are in [`crate::outputs`].
 
 use std::path::PathBuf;
 
 use mxl_nmos::{
-    media_types, Device, Format, MxlDomain, Node, NodeImplementation, Receiver, ReceiverCaps, Role,
+    media_types, Device, EventReceiver, Format, MxlDomain, Node, NodeImplementation, Receiver,
+    ReceiverCaps, Role,
 };
+use nmos_events::EventsClient;
 use serde_json::json;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -31,6 +35,74 @@ pub fn input_index(key: &str) -> Option<usize> {
         .parse::<usize>()
         .ok()?
         .checked_sub(1)
+}
+
+/// Program or Preview: the two IS-07 tally receivers of an input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum TallyKind {
+    Program,
+    Preview,
+}
+
+impl TallyKind {
+    pub const ALL: [TallyKind; 2] = [TallyKind::Program, TallyKind::Preview];
+
+    /// `Program` or `Preview`, as in the receivers' labels and descriptions.
+    pub fn name(self) -> &'static str {
+        match self {
+            TallyKind::Program => "Program",
+            TallyKind::Preview => "Preview",
+        }
+    }
+
+    fn key_suffix(self) -> &'static str {
+        match self {
+            TallyKind::Program => "tally-program",
+            TallyKind::Preview => "tally-preview",
+        }
+    }
+}
+
+/// The key of an input's tally receiver: `in-<n>-tally-program` / `-preview`
+/// (`index` from 0).
+pub fn tally_key(index: usize, kind: TallyKind) -> String {
+    format!("in-{}-{}", index + 1, kind.key_suffix())
+}
+
+/// The input (from 0) and kind of a tally receiver key.
+pub fn tally_of_key(key: &str) -> Option<(usize, TallyKind)> {
+    let rest = key.strip_prefix("in-")?;
+    let (n, suffix) = rest.split_once('-')?;
+    let kind = TallyKind::ALL
+        .into_iter()
+        .find(|k| k.key_suffix() == suffix)?;
+    Some((n.parse::<usize>().ok()?.checked_sub(1)?, kind))
+}
+
+/// An input's IS-07 tally receiver (boolean, WebSocket transport). The label
+/// follows the input's (`Input 3 Tally Program`, or `<track> Tally Program` once
+/// the stack renamed the input); the description `MXL audio input <n> Tally
+/// Program` stays, as the audio receiver's does, so the stack matches it.
+pub fn tally_receiver(input: &InputConfig, kind: TallyKind) -> EventReceiver {
+    let mut r = EventReceiver::boolean(tally_key(input.input - 1, kind), DEVICE_KEY)
+        .label(format!("{} Tally {}", input.label, kind.name()))
+        .description(format!(
+            "MXL audio input {} Tally {}",
+            input.input,
+            kind.name()
+        ));
+    mxl_nmos::add_group_hint(&mut r.tags, &input.label, &format!("Tally {}", kind.name()));
+    r
+}
+
+/// Insert (or update, keeping their connections) the audio receiver and the two
+/// tally receivers of `input`.
+pub fn insert_input(node: &Node, input: &InputConfig) -> Result<(), mxl_nmos::Error> {
+    node.insert_receiver(receiver(input))?;
+    for kind in TallyKind::ALL {
+        node.insert_event_receiver(tally_receiver(input, kind))?;
+    }
+    Ok(())
 }
 
 /// The receiver of an input (BCP-004-01 caps: float32, 1–64 channels, 48 kHz).
@@ -61,13 +133,15 @@ pub type LoopCheck =
     std::sync::Arc<std::sync::OnceLock<std::sync::Arc<std::sync::Mutex<crate::control::Control>>>>;
 
 /// Build the node. Activations of receivers go to `routes`; the callback accepts
-/// at once and never waits for media (§3.1).
+/// at once and never waits for media (§3.1). Activations of the tally receivers
+/// subscribe `events` (keys from [`tally_key`]).
 pub fn build(
     config: &Config,
     inputs: &[InputConfig],
     routes: UnboundedSender<RouteRequest>,
     connections_path: PathBuf,
     loop_check: LoopCheck,
+    events: EventsClient,
 ) -> Result<Node, mxl_nmos::Error> {
     let scan = config.scan_path.clone();
     let own = config.output_domain_dir.clone();
@@ -117,11 +191,12 @@ pub fn build(
         if let Err(err) = crate::state::save_connections(&connections_path, &all) {
             tracing::error!("saving the IS-05 connections failed: {err}");
         }
-    });
+    })
+    .events_client(events);
     let node = Node::new(config.nmos_settings(), implementation)?;
     node.insert_device(Device::new(DEVICE_KEY, DEVICE_NAME).description("MXL audio mixer"))?;
     for input in inputs {
-        node.insert_receiver(receiver(input))?;
+        insert_input(&node, input)?;
     }
     Ok(node)
 }
@@ -136,5 +211,28 @@ mod tests {
         assert_eq!(input_index("in-16"), Some(15));
         assert_eq!(input_index("in-0"), None);
         assert_eq!(input_index("out-1"), None);
+        assert_eq!(input_index("in-3-tally-program"), None);
+        assert_eq!(tally_key(2, TallyKind::Program), "in-3-tally-program");
+        assert_eq!(tally_key(0, TallyKind::Preview), "in-1-tally-preview");
+        assert_eq!(
+            tally_of_key("in-12-tally-preview"),
+            Some((11, TallyKind::Preview))
+        );
+        assert_eq!(tally_of_key("in-0-tally-program"), None);
+        assert_eq!(tally_of_key("in-1"), None);
+        assert_eq!(tally_of_key("in-1-tally-amber"), None);
+    }
+
+    #[test]
+    fn tally_receivers_are_labelled_by_input_and_described_by_number() {
+        let mut input = InputConfig::default_for(2);
+        let r = tally_receiver(&input, TallyKind::Program);
+        assert_eq!(r.key, "in-3-tally-program");
+        assert_eq!(r.label, format!("{} Tally Program", input.label));
+        assert_eq!(r.description, "MXL audio input 3 Tally Program");
+        input.label = "Presenter".into();
+        let r = tally_receiver(&input, TallyKind::Preview);
+        assert_eq!(r.label, "Presenter Tally Preview");
+        assert_eq!(r.description, "MXL audio input 3 Tally Preview");
     }
 }

@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # lm/**: the Livemotion fork's work branches (no PRs there).
+    branches: [main, "lm/**"]
   pull_request:
 
 env:
@@ -108,6 +109,8 @@ jobs:
       - name: Web UI build (embedded by cargo build)
         run: cd web && npm ci --no-audit --no-fund && npm run build
       - run: cargo build --release --bins
+      - name: is07-kit (IS-07 fake source and probe, Livemotion fork)
+        run: cargo install --locked --git https://github.com/livemotionch/mxl-nmos --tag v0.2.0-lm.1 is07-kit
       - name: MediaMTX v1.20.1 (the preview server)
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/mediamtx.tgz" https://github.com/bluenviron/mediamtx/releases/download/v1.20.1/mediamtx_v1.20.1_linux_amd64.tar.gz

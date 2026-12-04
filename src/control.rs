@@ -82,6 +82,9 @@ pub struct Control {
     compiler: Compiler,
     pub analyser: crate::analysis::Analyser,
     pub tally: crate::tally::Tally,
+    /// The IS-07 tally of the inputs (Livemotion fork): it takes precedence over
+    /// `tally` for the strips of an input whose tally receivers are activated.
+    pub is07: crate::tally_is07::Is07Tally,
     /// Monitors heard in the browser (§10.1, B.1).
     pub streams: crate::preview::Streams,
     /// Most personal monitors.
@@ -187,6 +190,7 @@ impl Control {
             compiler,
             analyser: crate::analysis::Analyser::new(config.block_samples as usize),
             tally: crate::tally::Tally::default(),
+            is07: crate::tally_is07::Is07Tally::default(),
             streams: crate::preview::Streams::new(config),
             max_personal: config.max_web_monitors,
             talkers: crate::preview::talkback::Talkers::new(config),
@@ -743,18 +747,23 @@ impl Control {
         self.analyser.tick(&mut self.engine.analysis);
     }
 
-    /// The AFV gain of every strip with AFV on: 1 while its tally index is on air,
-    /// its depth otherwise (also without a tally index or before any tally).
+    /// The tally a strip follows (and shows): its input's IS-07 tally while one
+    /// of that input's tally receivers is activated (TSL is then ignored), else
+    /// its TSL tally index, else none. The input is the first one the strip's
+    /// active input set reads.
+    pub fn strip_tally(&self, s: &crate::mix::model::Strip) -> crate::tally_is07::TallyState {
+        crate::tally_is07::strip_tally(s, &self.is07, &self.tally)
+    }
+
+    /// The AFV gain of every strip with AFV on: 1 while its tally is on air
+    /// (Program), its depth otherwise (also without a tally or before any). A
+    /// lost IS-07 link holds the last state (D58).
     fn afv_targets(&self, mix: &Mix) -> HashMap<String, f32> {
         mix.strips
             .iter()
             .filter_map(|s| {
-                let a = s.afv.filter(|a| a.enabled)?;
-                let on = s.tally_index.is_some_and(|i| self.tally.on_air(i));
-                Some((
-                    s.id.clone(),
-                    if on { 1.0 } else { a.depth_db.gain() as f32 },
-                ))
+                let g = crate::tally_is07::afv_gain(s, self.strip_tally(s))?;
+                Some((s.id.clone(), g))
             })
             .collect()
     }
@@ -762,6 +771,20 @@ impl Control {
     /// One TSL packet; AFV strips whose tally changed fade open or closed.
     pub fn tally_packet(&mut self, config: &Config, packet: &[u8]) {
         if self.tally.packet(config, packet) {
+            self.apply_afv();
+        }
+    }
+
+    /// A change of an IS-07 tally receiver (`key`, its state from the events
+    /// client); AFV strips whose tally changed fade open or closed.
+    pub fn is07_change(&mut self, key: &str, state: &nmos_events::SubscriptionState) {
+        if self.is07.update(key, state) {
+            tracing::info!(
+                receiver = key,
+                value = ?state.value,
+                link = %state.link,
+                "IS-07 tally"
+            );
             self.apply_afv();
         }
     }
@@ -793,32 +816,45 @@ impl Control {
         }
     }
 
-    /// Per AFV strip: its tally index, on air, preview, open.
+    /// Per strip with a tally (IS-07 or a TSL index): its tally index, on air,
+    /// preview, AFV and open, and `tally_state`; per input with an activated
+    /// IS-07 tally receiver its `tally_state`.
     pub fn tally_status(&self) -> serde_json::Value {
         let strips: serde_json::Map<String, serde_json::Value> = self
             .mix
             .strips
             .iter()
-            .filter(|s| s.tally_index.is_some())
-            .map(|s| {
-                let i = s.tally_index.unwrap_or_default();
-                (
+            .filter_map(|s| {
+                let t = self.strip_tally(s);
+                if t.path == crate::tally_is07::Path::None {
+                    return None;
+                }
+                Some((
                     s.id.clone(),
                     serde_json::json!({
-                        "index": i,
-                        "on_air": self.tally.on_air(i),
-                        "preview": self.tally.preview(i),
+                        "index": s.tally_index,
+                        "input": crate::tally_is07::strip_input(s),
+                        "on_air": t.program,
+                        "preview": t.preview,
                         "afv": s.afv.is_some_and(|a| a.enabled),
                         "afv_open": self.compiler.afv.get(&s.id).is_some_and(|g| *g >= 1.0),
+                        "tally_state": t,
                     }),
-                )
+                ))
             })
+            .collect();
+        let inputs: serde_json::Map<String, serde_json::Value> = self
+            .is07
+            .states()
+            .into_iter()
+            .map(|(i, t)| (i.to_string(), serde_json::json!({ "tally_state": t })))
             .collect();
         serde_json::json!({
             "packets": self.tally.packets,
             "errors": self.tally.errors,
             "last_packet_age_s": self.tally.last_packet_age_s(),
             "strips": strips,
+            "inputs": inputs,
         })
     }
 

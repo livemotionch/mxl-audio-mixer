@@ -333,7 +333,7 @@ async fn import(State(app): State<App>, body: axum::body::Bytes) -> Response {
         return error(StatusCode::BAD_REQUEST, e);
     }
     for input in &show.inputs {
-        let _ = app.node.insert_receiver(crate::nmos::receiver(input));
+        let _ = crate::nmos::insert_input(&app.node, input);
     }
     let mut output_errors = Vec::new();
     if let Some(mix) = show.mix {
@@ -418,7 +418,7 @@ async fn patch_input(
     };
     match result {
         Ok(config) => {
-            let _ = app.node.insert_receiver(crate::nmos::receiver(&config));
+            let _ = crate::nmos::insert_input(&app.node, &config);
             // C2: strips of this input still named after its old alias take the new one.
             // (Not when it is cleared: the strips keep their names.)
             let default = crate::inputs::InputConfig::default_for(i).label;
@@ -633,6 +633,12 @@ async fn metrics(State(app): State<App>) -> Response {
         "counter",
         "TSL UMD 5.0 packets received (UDP and TCP).",
         vec![format!(" {}", control.tally.packets)],
+    );
+    metric(
+        "tally_latency_seconds",
+        "histogram",
+        "IS-07 tally: receipt − creation_timestamp of every state received.",
+        control.is07.latency.lines(),
     );
     metric(
         "plan_compile_seconds",
