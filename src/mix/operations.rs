@@ -13,7 +13,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::model::{Bus, Db, Kind, Minus, Mix, Send, Strip, Tap};
+use super::model::{Bus, Db, Kind, Minus, Mix, Send, SendAfv, Strip, Tap};
 use super::room::Source;
 use super::Format;
 
@@ -78,6 +78,43 @@ fn after_fader(tap: &Tap) -> bool {
     matches!(tap, Tap::PostFader | Tap::PostPan)
 }
 
+/// What audio-follows-video each strip's send into a new group takes (D347):
+/// `ignore` when every moved send of the strip ignores it, else unset (a
+/// post-pan send follows). `Err` names the strips whose moved sends disagree
+/// (some ignore, some follow): through one group send they cannot both stay.
+pub fn group_afv(mix: &Mix, strips: &[String]) -> Result<Vec<Option<SendAfv>>, String> {
+    let mut out = Vec::new();
+    let mut mixed = Vec::new();
+    for st in strips {
+        let ignores: Vec<(bool, &str)> = mix
+            .sends
+            .iter()
+            .filter(|s| &s.from == st && after_fader(&s.tap))
+            .map(|s| (s.afv == Some(SendAfv::Ignore), s.to.as_str()))
+            .collect();
+        if ignores.iter().all(|(i, _)| *i) && !ignores.is_empty() {
+            out.push(Some(SendAfv::Ignore));
+        } else if ignores.iter().any(|(i, _)| *i) {
+            let list: Vec<String> = ignores
+                .iter()
+                .map(|(i, to)| format!("{st} → {to} ({})", if *i { "ignore" } else { "follow" }))
+                .collect();
+            mixed.push(list.join(", "));
+            out.push(None);
+        } else {
+            out.push(None);
+        }
+    }
+    if mixed.is_empty() {
+        Ok(out)
+    } else {
+        Err(format!(
+            "the sends that would move into the group differ in audio-follows-video: {}; set them alike first",
+            mixed.join("; ")
+        ))
+    }
+}
+
 /// Group `strips` into a new bus: their post-fader (and post-pan) sends move to
 /// the group, which sends to each of those buses; pre-fader sends (auxes) stay.
 /// Refused when a mix-minus of one of those buses leaves out one of the strips:
@@ -90,6 +127,7 @@ pub fn group(
     format: Option<Format>,
 ) -> Result<Made, String> {
     strips_of(mix, strips)?;
+    let afv = group_afv(mix, strips)?;
     let moving: Vec<&str> = mix
         .sends
         .iter()
@@ -128,8 +166,11 @@ pub fn group(
         !moved
     });
     mix.buses.push(bus);
-    for s in strips {
-        mix.sends.push(send(s, &id, Tap::PostPan));
+    for (s, afv) in strips.iter().zip(afv) {
+        mix.sends.push(Send {
+            afv,
+            ..send(s, &id, Tap::PostPan)
+        });
     }
     for t in targets {
         mix.sends.push(send(&id, &t, Tap::PostFader));
@@ -646,6 +687,35 @@ mod tests {
         mix_minus(&mut m, "main", &["phone".into()], None, None).unwrap();
         let err = group(&mut m, &["phone".into()], None, None, None).unwrap_err();
         assert!(err.contains("minus-1"), "{err}");
+    }
+
+    #[test]
+    fn group_keeps_or_refuses_a_send_s_afv() {
+        // host → main ignores AFV: its group send ignores it too.
+        let mut m = mix();
+        m.sends
+            .iter_mut()
+            .filter(|s| s.from == "host" && after_fader(&s.tap))
+            .for_each(|s| s.afv = Some(SendAfv::Ignore));
+        group(&mut m, &["host".into(), "guest".into()], None, None, None).unwrap();
+        assert_eq!(
+            m.send("host", "group-1").unwrap().afv,
+            Some(SendAfv::Ignore)
+        );
+        assert_eq!(m.send("guest", "group-1").unwrap().afv, None);
+        // Two moved sends of one strip that differ: refused, naming them.
+        let mut m = mix();
+        m.buses.push(Bus::new("rec", Format::Stereo));
+        m.sends.push(send("host", "rec", Tap::PostFader));
+        m.sends.last_mut().unwrap().afv = Some(SendAfv::Ignore);
+        let before = m.clone();
+        let err = group(&mut m, &["host".into()], None, None, None).unwrap_err();
+        assert!(
+            err.contains("host → rec (ignore)") && err.contains("host → main (follow)"),
+            "{err}"
+        );
+        assert_eq!(m, before);
+        assert!(group_afv(&m, &["host".into()]).is_err());
     }
 
     #[test]

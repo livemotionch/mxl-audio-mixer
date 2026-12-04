@@ -349,10 +349,15 @@ bus keeps the mic open) or nothing (the rule before: a tap after the fader stage
 follows, an earlier one does not). It is in the send's JSON only while set
 (`{"from": "vox", "to": "rec", "tap": "post-pan", …, "afv": "ignore"}`), set with
 `PUT /api/v1/sends/<from>/<to>` (`null` clears it); refused (400) on a send from a
-bus, which has no AFV. With AFV off on the strip it does nothing.
+bus, which has no AFV. With AFV off on the strip it does nothing. Grouping strips
+(`POST /api/v1/operations/group`) keeps it: a strip whose moved post-fader sends all
+`ignore` AFV sends into the group with `ignore`; moved sends that differ are refused
+(409, naming them).
 
 What else carries the AFV gain: the strip's meter after the fader (and a
-`meter_tap` after it), its outputs and direct outs picked up after the fader,
+`meter_tap` after it; every tap after the fader, the pre/post EQ and dynamics
+ones of nodes there too), its outputs and direct outs picked up after the fader
+(not a direct out before the trim, which reads the raw input),
 virtual outputs and keys from a tap after the fader, the VAD where it reads
 after the fader. Monitoring never: PFL, AFL and a control-room monitor of the
 strip hear it without AFV, so a closed mic can always be listened to. Nodes after

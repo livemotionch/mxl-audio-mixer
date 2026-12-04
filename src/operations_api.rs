@@ -60,6 +60,11 @@ struct GroupBody {
 async fn group(State(app): State<App>, bytes: axum::body::Bytes) -> Response {
     match parse::<GroupBody>(&bytes).await {
         Ok(b) => {
+            // Moved sends that differ in AFV (D347): a conflict with the mix.
+            let conflict = operations::group_afv(&app.control().mix, &b.strips).err();
+            if let Some(e) = conflict {
+                return *crate::api::conflict(e);
+            }
             run(&app, |m| {
                 operations::group(m, &b.strips, b.id, b.name, b.format)
             })

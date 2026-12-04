@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.7.3-lm.5 (Livemotion fork, 2026-12-04)
+
+- Audio-follows-video fixes (1.7.3-lm.3):
+  - A direct out **before the trim** (`pre_trim`) placed after the fader got the AFV gain because of where it sits; it reads the raw input, so it no longer does (an iso recorder keeps the mic off Program) (D345).
+  - The **pre/post EQ and pre/post dynamics taps** of an EQ or dynamics node after the fader had lost the AFV gain: outputs, virtual outputs, keys, strips reading the signal and a meter there were open off Program, and an unset send there did not follow. They carry it again, and a send there set to `ignore` gets them without it (D346).
+  - **Group** (`POST /api/v1/operations/group`): a strip whose moved post-fader sends all `ignore` AFV gets its send into the group set to `ignore` (before: unset, so it followed); moved sends of one strip that differ (some ignore, some follow) are refused with 409 naming them (D347).
+- A send split into parts (a wide strip through its surround panner into a bus) ramped its gain once per part per block, so a 10 ms send ramp ended early and the parts read different gains; it now moves once per block (D348, pre-existing since 1.7.0).
+
 ## 1.7.3-lm.4 (Livemotion fork, 2026-12-04)
 
 - Audio players, two fixes:
