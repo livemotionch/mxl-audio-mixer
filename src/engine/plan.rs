@@ -48,6 +48,9 @@ pub struct Node {
     pub curve: bool,
 }
 
+/// [`Step::SendCurve`] without a position node.
+pub const NO_CURVE: u32 = u32::MAX;
+
 /// The equal-power gain of position `p` (0 closed at −∞, 1 open): sin(p·π/2).
 #[inline]
 pub fn equal_power(p: f32) -> f32 {
@@ -174,7 +177,10 @@ pub enum Step {
     /// moves it on, once per block, after every step that reads it.
     CurveGain { node: u32, src: Span, dst: Span },
     /// [`Step::Send`] × [`equal_power`] of position node `curve`'s value 0 (a
-    /// send that follows its strip's AFV). Advances `node` only.
+    /// send that follows its strip's AFV), or × 1 with `curve` [`NO_CURVE`].
+    /// Advances neither node: a [`Step::Advance`] of `node` follows the send's
+    /// last step, so a send in several parts (a wide strip's surround columns)
+    /// moves its ramp on once per block (D348).
     SendCurve {
         node: u32,
         curve: u32,
@@ -674,16 +680,16 @@ impl Plan {
     /// times `with` (another node's value 0, or 1) into `out`; `false` when it
     /// is 0 all through (nothing to add).
     fn curve_gains(&self, node: u32, with: Option<u32>, out: &mut [f32]) -> bool {
-        let n = &self.nodes[node as usize];
+        let n = (node != NO_CURVE).then(|| &self.nodes[node as usize]);
         let w = with.map(|i| &self.nodes[i as usize]);
         let mut any = false;
-        if !n.ramping() && w.is_none_or(|w| !w.ramping()) {
-            let g = equal_power(n.target[0]) * w.map_or(1.0, |w| w.target[0]);
+        if n.is_none_or(|n| !n.ramping()) && w.is_none_or(|w| !w.ramping()) {
+            let g = n.map_or(1.0, |n| equal_power(n.target[0])) * w.map_or(1.0, |w| w.target[0]);
             out.fill(g);
             return g != 0.0;
         }
         for (k, o) in out.iter_mut().enumerate() {
-            let g = equal_power(n.at(0, k)) * w.map_or(1.0, |w| w.at(0, k));
+            let g = n.map_or(1.0, |n| equal_power(n.at(0, k))) * w.map_or(1.0, |w| w.at(0, k));
             any |= g != 0.0;
             *o = g;
         }
@@ -874,7 +880,6 @@ impl Plan {
                         }
                     }
                     self.scratch = g;
-                    self.nodes[node as usize].finish_block(block);
                 }
                 Step::Advance { node } => {
                     self.nodes[node as usize].finish_block(block);
@@ -1453,6 +1458,7 @@ mod tests {
         });
         b.step(Step::Output { src: wet, slot: 0 });
         b.step(Step::Output { src: bus, slot: 1 });
+        b.step(Step::Advance { node: send });
         b.step(Step::Advance { node: pos });
         let mut plan = b.finish();
         // 4 blocks for the whole way.
@@ -1480,5 +1486,50 @@ mod tests {
         assert_eq!(next.nodes[0].current(), plan.nodes[pos as usize].current());
         assert_eq!(next.nodes[0].target(), &[0.0]);
         assert_eq!(next.nodes[0].left, 3 * B as u32);
+    }
+
+    /// A send in two parts (a wide strip's surround columns) with a ramping
+    /// send gain: both parts read the same ramp, which moves on once a block.
+    #[test]
+    fn a_send_in_parts_ramps_once_per_block() {
+        const B: usize = 48;
+        let mut b = PlanBuilder::new(B);
+        let src = b.buffers(2);
+        for c in 0..2 {
+            b.step(Step::Patch {
+                input: 0,
+                channel: c as u32,
+                dst: b.buffer(src, c),
+            });
+        }
+        let bus = b.buffers(1);
+        b.step(Step::Clear { dst: bus });
+        let send = b.node(3, &[0.0], 0);
+        let coefficients = b.coefficients(&[1.0]);
+        for c in 0..2 {
+            b.step(Step::SendCurve {
+                node: send,
+                curve: NO_CURVE,
+                src: Span {
+                    start: src.start + c,
+                    len: 1,
+                },
+                dst: bus,
+                coefficients,
+            });
+        }
+        b.step(Step::Advance { node: send });
+        b.step(Step::Output { src: bus, slot: 0 });
+        let mut plan = b.finish();
+        assert!(plan.set_param(3, &[1.0], 4 * B as u32));
+        let inputs = TestInputs(vec![vec![vec![1.0; B], vec![1.0; B]]]);
+        let mut out = TestOutputs::default();
+        for k in 0..5 {
+            plan.process((k * B) as u64, &inputs, &mut out);
+        }
+        for (i, y) in out.0[0][0].iter().enumerate() {
+            let want = 2.0 * ((i + 1) as f32 / (4 * B) as f32).min(1.0);
+            assert!((y - want).abs() < 1e-5, "{i}: {y} {want}");
+        }
     }
 }

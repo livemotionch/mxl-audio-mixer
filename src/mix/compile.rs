@@ -249,6 +249,9 @@ struct AfvTaps {
     after: Vec<(String, Span)>,
     post: Span,
     pan: Span,
+    /// Pre-EQ, post-EQ, pre-dynamics, post-dynamics where they lie after the
+    /// fader stage (D346).
+    named: [Option<Span>; 4],
 }
 
 impl Taps {
@@ -263,6 +266,10 @@ impl Taps {
             Tap::PostFader => Some(a.post),
             Tap::PostPan => Some(a.pan),
             Tap::After(id) => a.after.iter().find(|(n, _)| n == id).map(|(_, s)| *s),
+            Tap::PreEq => a.named[0],
+            Tap::PostEq => a.named[1],
+            Tap::PreDynamics => a.named[2],
+            Tap::PostDynamics => a.named[3],
             _ => None,
         };
         (dry.unwrap_or(span), latency)
@@ -774,7 +781,9 @@ impl Build<'_> {
                         open: !p.bypass,
                         chain: hash((commit_samples, &p.id, pre_trim)),
                         downmix_set: downmix_set.clone(),
-                        afv: faded.is_some(),
+                        // A pre-trim one reads the raw input wherever it
+                        // sits: no AFV (D345).
+                        afv: faded.is_some() && !*pre_trim,
                     });
                 }
                 ProcKind::Insert { .. } => {
@@ -803,10 +812,12 @@ impl Build<'_> {
         };
         let (fe, le) = Mix::category_span(chain, Category::Eq);
         let (fd, ld) = Mix::category_span(chain, Category::Dynamics);
-        let named = [at(fe), at(le), at(fd), at(ld)];
+        let named_at = [fe, le, fd, ld];
+        let named = named_at.map(at);
         let pre_fader = pre_fader.expect("the fader stage ran");
         ChainOut {
             named,
+            named_at,
             pre_fader,
             meter: meter.unwrap_or(cur),
             post: (cur, latency),
@@ -834,6 +845,8 @@ struct ChainOut {
     after: Vec<(String, Span, usize)>,
     /// Pre-EQ, post-EQ, pre-dynamics, post-dynamics.
     named: [(Span, usize); 4],
+    /// Their chain positions (0: the chain's input, else after `after[pos − 1]`).
+    named_at: [usize; 4],
     /// The fader stage's input.
     pre_fader: (Span, usize),
     /// Where a strip's meter reads: after its fader, before its mute.
@@ -1326,9 +1339,14 @@ impl Compiler {
                         .map(|(i, s, l)| (i, s, l + input_latency))
                         .collect();
                     let (mut post, mut pan, mut meter) = (out.post, pan, out.meter);
+                    let mut named = out.named;
                     let afv = match (afv_node, out.faded) {
                         (Some(node), Some((first, _))) => {
-                            let dry = AfvTaps {
+                            // A named tap after the fader stage is an `after`
+                            // entry there: with AFV, its dry one kept (D346).
+                            let downstream = out.named_at.map(|pos| pos > first);
+                            let mut dry = AfvTaps {
+                                named: [None; 4],
                                 node,
                                 after: after[first..]
                                     .iter()
@@ -1351,6 +1369,12 @@ impl Compiler {
                             for a in &mut after[first..] {
                                 a.1 = with(&mut c, a.1);
                             }
+                            for i in 0..4 {
+                                if downstream[i] {
+                                    dry.named[i] = Some(named[i].0);
+                                    named[i].0 = after[out.named_at[i] - 1].1;
+                                }
+                            }
                             post.0 = with(&mut c, post.0);
                             pan = with(&mut c, pan);
                             meter = with(&mut c, meter);
@@ -1363,10 +1387,10 @@ impl Compiler {
                         input_latency,
                         chain_in,
                         after,
-                        pre_eq: shift(out.named[0]),
-                        post_eq: shift(out.named[1]),
-                        pre_dynamics: shift(out.named[2]),
-                        post_dynamics: shift(out.named[3]),
+                        pre_eq: shift(named[0]),
+                        post_eq: shift(named[1]),
+                        pre_dynamics: shift(named[2]),
+                        post_dynamics: shift(named[3]),
                         pre_fader: shift(out.pre_fader),
                         post: shift(post),
                         pan,
@@ -1556,22 +1580,26 @@ impl Compiler {
                             ),
                             vec![gain],
                         );
-                        for src in parts {
-                            c.b.step(match afv {
-                                Some(curve) => Step::SendCurve {
-                                    node,
-                                    curve,
-                                    src,
-                                    dst: sum,
-                                    coefficients,
-                                },
-                                None => Step::Send {
-                                    node,
-                                    src,
-                                    dst: sum,
-                                    coefficients,
-                                },
+                        // Following AFV, or in parts: every part reads the
+                        // send's ramp, one Advance moves it on (D348).
+                        if afv.is_none() && parts.len() == 1 {
+                            c.b.step(Step::Send {
+                                node,
+                                src: parts[0],
+                                dst: sum,
+                                coefficients,
                             });
+                        } else {
+                            for src in parts {
+                                c.b.step(Step::SendCurve {
+                                    node,
+                                    curve: afv.unwrap_or(crate::engine::plan::NO_CURVE),
+                                    src,
+                                    dst: sum,
+                                    coefficients,
+                                });
+                            }
+                            c.b.step(Step::Advance { node });
                         }
                     }
                     let chain_sig = chain_hash(&bus.chain);
@@ -3228,32 +3256,43 @@ mod tests {
         assert_ne!(a.structure, b.structure);
         let id = compiler.node_id("strip/vox/afv").expect("afv node");
         assert_eq!(b.nodes[&id].values, vec![0.25]);
-        let advances = |c: &Compiled| {
+        let pos = b.nodes[&id].index;
+        let advances = |c: &Compiled, node: u32| {
             c.plan
                 .steps
                 .iter()
-                .filter(|s| matches!(s, Step::Advance { .. }))
+                .filter(|s| matches!(s, Step::Advance { node: n } if *n == node))
                 .count()
         };
-        assert_eq!(advances(&b), 1);
+        assert_eq!(advances(&b, pos), 1);
         // The node is moved on after every step that reads it.
         let last_reader = b
             .plan
             .steps
             .iter()
-            .rposition(|s| matches!(s, Step::CurveGain { .. } | Step::SendCurve { .. }))
+            .rposition(|s| {
+                matches!(s, Step::CurveGain { node, .. } if *node == pos)
+                    || matches!(s, Step::SendCurve { curve, .. } if *curve == pos)
+            })
             .unwrap();
         let advance = b
             .plan
             .steps
             .iter()
-            .position(|s| matches!(s, Step::Advance { .. }))
+            .position(|s| matches!(s, Step::Advance { node } if *node == pos))
             .unwrap();
         assert!(advance > last_reader);
+        // The following send (vox → main, post-pan) moves its own ramp on once.
+        let send = b.nodes[&compiler.node_id("send/vox/main").unwrap()].index;
+        assert_eq!(advances(&b, send), 1);
         // Off again: the node goes.
         with.strips[0].afv.as_mut().unwrap().enabled = false;
         let c = compile(&mut compiler, &with, 48);
-        assert_eq!(advances(&c), 0);
+        assert!(!c
+            .plan
+            .steps
+            .iter()
+            .any(|s| matches!(s, Step::Advance { .. })));
         assert_eq!(c.structure, a.structure);
     }
 
@@ -3302,6 +3341,84 @@ mod tests {
         m.sends[0].afv = Some(SendAfv::Follow);
         let (pre, post, out, meter, _) = afv_heard(&m, 0.0);
         assert_eq!((pre, post, out, meter), (0.5, 0.5, 0.5, 0.5));
+    }
+
+    fn node_of(id: &str, kind: serde_json::Value) -> Proc {
+        Proc {
+            id: id.into(),
+            bypass: false,
+            branch: None,
+            kind: serde_json::from_value(kind).unwrap(),
+        }
+    }
+
+    /// Named taps after the fader stage (pre/post EQ, pre/post dynamics) carry
+    /// AFV like the other taps there (D346): an output and an unset send get
+    /// it, a send set to `ignore` does not.
+    #[test]
+    fn afv_on_named_taps_after_the_fader() {
+        let mut m = afv_mix();
+        m.strips[0].chain = vec![
+            node_of("fader", serde_json::json!({"type": "fader"})),
+            node_of("eq-1", serde_json::json!({"type": "eq", "bands": []})),
+            node_of(
+                "compressor-1",
+                serde_json::json!({"type": "compressor", "threshold_db": 0.0, "ratio": 1.0,
+                    "knee_db": 0.0, "attack_ms": 1.0, "release_ms": 10.0, "makeup_db": 0.0,
+                    "detector": "rms"}),
+            ),
+        ];
+        for tap in [Tap::PreEq, Tap::PostEq, Tap::PreDynamics, Tap::PostDynamics] {
+            m.sends[1].tap = tap.clone();
+            m.sends[1].afv = None;
+            m.outputs[2].tap = Some(tap.clone());
+            let (_, post, out, ..) = afv_heard(&m, 0.0);
+            assert_eq!((post, out), (0.0, 0.0), "{tap:?} closed");
+            let (_, post, out, ..) = afv_heard(&m, 1.0);
+            assert!(
+                (post - 0.5).abs() < 1e-5 && (out - 0.5).abs() < 1e-5,
+                "{tap:?} open"
+            );
+            m.sends[1].afv = Some(SendAfv::Ignore);
+            let (_, post, out, ..) = afv_heard(&m, 0.0);
+            assert!((post - 0.5).abs() < 1e-5, "{tap:?} ignore: {post}");
+            assert_eq!(out, 0.0, "{tap:?}: the output keeps AFV");
+        }
+        // Before the fader the named taps stay without AFV.
+        m.strips[0].chain.rotate_left(1); // eq, compressor, fader
+        m.sends[1].tap = Tap::PostEq;
+        m.sends[1].afv = None;
+        assert!((afv_heard(&m, 0.0).1 - 0.5).abs() < 1e-5);
+        m.sends[1].afv = Some(SendAfv::Follow);
+        assert_eq!(afv_heard(&m, 0.0).1, 0.0);
+    }
+
+    /// A direct out before the trim reads the raw input wherever it sits in
+    /// the chain: no AFV, also after the fader (D345). One after the fader
+    /// that is not pre-trim gets it.
+    #[test]
+    fn afv_skips_a_pre_trim_direct_out_after_the_fader() {
+        let heard = |pre_trim: bool| {
+            let mut m = afv_mix();
+            m.outputs.pop();
+            m.strips[0].chain = vec![
+                node_of("fader", serde_json::json!({"type": "fader"})),
+                node_of(
+                    "iso",
+                    serde_json::json!({"type": "direct-out", "pre_trim": pre_trim}),
+                ),
+            ];
+            let mut compiler = Compiler::default();
+            compiler.afv.insert("vox".into(), 0.0);
+            let slots = HashMap::from([("vox/iso".to_string(), 6)]);
+            let mut c = compiler.compile(&m, 48, 0, &slots, &HashMap::new());
+            let inputs = Inputs(vec![vec![vec![0.5; 48]]]);
+            let mut h = Heard::default();
+            c.plan.process(0, &inputs, &mut h);
+            h.out[&6]
+        };
+        assert_eq!(heard(true), 0.5, "pre-trim: the iso keeps the mic");
+        assert_eq!(heard(false), 0.0, "after the fader: with AFV");
     }
 
     #[test]
