@@ -387,6 +387,47 @@ The UI's Control room tab has the talkback panel: the mic (a configured one or
 this browser's microphone), a button per destination (a short press latches, a
 long one talks while held), "All", listen-back, and the mics and destinations.
 
+## Audio players (Livemotion fork)
+
+Up to 16 **players** (`pl-1` … `pl-16`, default 4 in a new show, none in an older
+one) play clips of the **audio pool** into strips: a strip channel's patch
+`{"player": "pl-1", "channel": 1}` (1 = L, 2 = R; a player is stereo, a mono clip
+plays on both). A player strip has no tally (`tally_state.path` `none`) and AFV
+does not act on it. The web console shows such a channel as "Player 1 L"; the
+full player UI is the Livemotion stack's audio-mixer UI service.
+
+- **Pool:** an upload (`POST /api/v1/pool/clips`, the file as the raw body, up to
+  `MIXER_POOL_MB`) is decoded once (WAV/BWF PCM 16/24/32 and float, AIFF, FLAC,
+  MP3, AAC/M4A, Ogg Vorbis, Ogg Opus), resampled to 48 kHz (rubato, FFT), measured
+  (EBU R128 integrated loudness, LRA, true peak, as heard: a mono clip on both
+  channels) and stored as float32 in `<MIXER_STATE_DIR>/pool/` (`c-<n>.f32`,
+  `c-<n>.json`, `c-<n>.peaks.json`: peaks per 10 ms). Mono or stereo only (415
+  otherwise). Per clip: name, colour, tags, in/out point, loop point, fade in/out
+  with a curve (`linear`, `equal-power`, `db`, `s-curve`), gain (normalise to a
+  target), loop and the end action (`stop`, or `next`: the next key of the cart
+  page it was played from).
+- **Transport:** `load` (while it plays: `cut`, the old clip fades in 10 ms, or
+  `crossfade` over the player's `crossfade_ms`, equal power), `play`, `pause` and
+  a resume (10 ms fades, the position kept), `stop` (to the in point), `cue`,
+  `fade` (over the clip's fade out or a given time, at least 10 ms, then stop),
+  `loop`, `unload`. A command takes effect at the next DSP block, sample-exact; a
+  loop jumps from the out point to the loop point without a fade; the clip's fade
+  out ends at the out point at a natural end.
+- **Real time:** clips under 30 s are in RAM whole; longer ones play their first
+  second from RAM and the rest from a ring that one reader thread fills 2 s ahead
+  (the loop point's first second is in RAM too). An empty ring plays silence,
+  counts an underrun (`underruns`, metric) and keeps the position. The DSP thread
+  never reads a file or allocates.
+- **Carts:** named pages of keys (a clip and its player, else the page's);
+  playing a key loads and plays it, or stops it when its player plays that clip.
+- **Show:** the players (count, names, load mode, crossfade, the loaded clip) and
+  the cart pages are in the show; after a restart every player is stopped at its
+  in point with its clip loaded. A clip missing from the pool is a
+  `load_warnings` entry. An older version (1.7.3-lm.1) loads the show without
+  players and carts and with the player channels unpatched (`patch_players`
+  beside `patch`). The pool is not part of the export. `GET /api/v1/status` has
+  `players: {count, playing}` and `pool: {used_bytes, limit_bytes, clips}`.
+
 ## Listening in the browser
 
 Every monitor can be heard in the browser (§10.1, the preview contract of
@@ -568,6 +609,7 @@ token.
 | `MEDIAMTX_ICE_UDP_PORT` | 8199 | WebRTC ICE UDP port of the built-in MediaMTX. |
 | `MEDIAMTX_BIN` | mediamtx | The built-in MediaMTX executable (the image has it). |
 | `MIXER_MAX_WEB_MONITORS` | 8 | Most personal monitor paths of browser clients at once. |
+| `MIXER_POOL_MB` | 2048 | Size limit of the audio pool (decoded float32 PCM of the players' clips under <MIXER_STATE_DIR>/pool), 1–1048576 MB (Livemotion fork). |
 | `MIXER_LINK_ROLE` | off | Remote link (§13): `off`, `master` or `slave`. |
 | `MIXER_LINK_TOKEN` | unset | Pre-shared token (a secret, 8 to 200 bytes). Required when the role is not off. `GET /api/v1/config` shows `set`, not the token. |
 | `MIXER_LINK_PEERS` | unset | Master: 1 to 4 `ws://` or `wss://` URLs of slaves (with a host), comma-separated, each slave once. The first is `s1`. |
@@ -1322,6 +1364,16 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | `DELETE /api/v1/talkback/talk/<mic>`, `DELETE /api/v1/talkback/talk` | stop a mic, or every mic |
 | `POST /api/v1/talkback/browser`, `DELETE …/browser/<id>` | `{"client"}`: this browser's microphone is on (repeat within 30 s); answers `{"id", "path", "whip_url", "whip_port"}` |
 | `GET`, `PUT`, `DELETE /api/v1/listen-back` | `{"destination"}` (its return) or `{"source"}` |
+| `GET /api/v1/pool` | the audio pool (Livemotion fork): `used_bytes`, `limit_bytes`, `clips` |
+| `POST /api/v1/pool/clips?name=&filename=` | upload a clip, the file as the raw body (any `Content-Type`; the file name from `filename`, else `Content-Disposition`, else `X-Filename`): 201 and the clip; 400 empty, 413 over the pool limit, 415 not decodable or more than 2 channels |
+| `GET`, `PATCH`, `DELETE /api/v1/pool/clips/<id>` | a clip; PATCH merges `name`, `colour`, `tags`, `in_samples`, `out_samples`, `loop_samples`, `fade_in_ms`, `fade_out_ms`, `fade_curve`, `gain_db`, `loop`, `end_action` (400: in < out ≤ length, loop in [in, out)); DELETE 204, 409 while a player plays it (one that only has it loaded unloads it; its cart keys become `null`) |
+| `POST /api/v1/pool/clips/<id>/normalise` | `{"target_lufs"}`: `gain_db` = target − integrated (409 without a loudness) |
+| `GET /api/v1/pool/clips/<id>/waveform` | `{"step_samples": 480, "channels", "peaks": [[…], …]}` (max \|x\| per 10 ms, 3 decimals) |
+| `GET`, `PUT /api/v1/players` | the players (`id`, `name`, `clip`, `state` `empty`/`stopped`/`playing`/`paused`/`fading`, `position_samples`, `remaining_samples`, `loop`, `load_mode`, `crossfade_ms`, `underruns`); PUT `{"count"}` 0–16 (409 removing one that plays or a strip reads) |
+| `GET`, `PATCH /api/v1/players/<id>` | one player; PATCH `{"name"?, "load_mode"?, "crossfade_ms"?}` |
+| `POST /api/v1/players/<id>/<action>` | `load` `{"clip", "play"?}`, `play`, `pause`, `stop`, `cue` `{"position_samples"}`, `fade` `{"ms"?}`, `loop` `{"on"}`, `unload`; answers the player after the DSP thread ran it (404 unknown player or clip, 409 nothing loaded) |
+| `GET`, `PUT /api/v1/carts` | `{"pages": [{"id", "name", "player", "keys": [{"clip", "player"} \| null, …]}]}`; PUT replaces all (400 unknown clip or player) |
+| `POST /api/v1/carts/<page>/keys/<index>/play` | play the key on its player (load and play; stop if it plays that clip): the player |
 | `GET /api/v1/tally` | the TSL settings, packets, every tally index's lamps (screen, display, LH, RH, label, age), the strips with a tally (index, input, on air, preview, AFV open, `tally_state`) and the inputs with an activated IS-07 tally receiver (`tally_state`) |
 | `GET /api/v1/inputs`, `GET /api/v1/inputs/<n>` | state (`unrouted`, `waiting`, `running`, `stalled`), flow, channels, delays, arrival lag, late/missing samples, re-opens; `sender_id` (from the IS-05 activation) and `connected_label`: the name of what is connected (the IS-04 sender label from the Query API v1.3, else the MXL flow's label; looked up off the control path when the route changes and every minute; a Query API that does not answer is retried with a backoff of 5 s to 1 min, meanwhile the last sender label stays) |
 | `PATCH /api/v1/inputs/<n>` | `{"label": …, "extra_delay": "auto" \| ms}`; `label` is the input's alias (`""`: back to "Input n"): strips that read only this input and still have the old alias as name take a new one |
@@ -1342,7 +1394,10 @@ on connect and within 40 ms of every change of the mix, from any client; `{"type
 `autolevels`: every auto-level's `state`; `ducks`: every ratio duck's `control`);
 `{"type": "logic", "graph", "block", "action", "dry_run", "t_ms"}` for every
 logic action (with `"log"` from a `log` block); `{"type": "selection", "signal"}` on connect
-and at every change of the shared selection; and `{"type": "analysis", …}` for clients that
+and at every change of the shared selection; `{"type": "players", "index", "players"}` (as `GET
+/api/v1/players`, `index` the mixer sample clock it applies at) on connect, at every change and
+10 times a second while a player plays or fades, `{"type": "pool", "pool"}` and `{"type": "carts",
+"carts"}` on connect and at every change (Livemotion fork); and `{"type": "analysis", …}` for clients that
 asked. A client may send `{"type": "subscribe", "meters": [ids] | null, "meter_hz":
 25, "analysis": false}` to receive only some signals' meters, less often, or the
 analyser. Changes go through the REST API; every change answers with
@@ -1376,7 +1431,8 @@ automatic delay covers), `input_delay_changes_total`, `input_late_events_total`
 (the source had not written the samples yet), `input_overrun_samples_total`
 (the ring had already overwritten them), `input_missing_samples_total`
 (both, and any other failed read), `input_reopens_total`; `logic_ticks_total`,
-`logic_actions_total{graph}`; with the remote link, `remote_link_up{peer}` and
+`logic_actions_total{graph}`; the audio players' `player_underruns_total{player}`,
+`pool_bytes`, `players_playing`; with the remote link, `remote_link_up{peer}` and
 `remote_link_rtt_ms{peer}`; `process_cpu_seconds_total`,
 `process_resident_memory_bytes`. All prefixed `mxl_audio_mixer_`.
 

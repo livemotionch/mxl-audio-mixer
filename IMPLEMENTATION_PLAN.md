@@ -26,12 +26,14 @@ current so that work can resume after an interruption.
 | 1.7.2 web UI: the status is shown at once again (1.7.1 showed it once per frame and could undo a solo) | done (PR 86), **released in 1.7.2** (2026-12-02; tag `v1.7.2` = `9296f40`) (`docs/release-notes/1.7.2.md`) |
 | 1.7.3 DSP: a late input block is concealed (the last block back and forth under the fade, 1 ms cross-fade back) | done (PR 89), **released in 1.7.3** (2026-12-03; tag `v1.7.3` = `62c5113`) (`docs/release-notes/1.7.3.md`) |
 | 1.7.3-lm.1 (Livemotion fork) tally over IS-07: two IS-07 receivers per input, AFV on the input's IS-07 tally ahead of TSL, a lost link held (D329–D332) | done, tag `v1.7.3-lm.1`, image `ghcr.io/livemotionch/mxl-audio-mixer:1.7.3-lm.1` |
+| 1.7.3-lm.2 (Livemotion fork) audio players: audio pool (decode once, 48 kHz float32), up to 16 players as strip sources, carts, events (D333–D338) | done on branch `lm/audio-players` |
 | M10 performance | measured at every release (the §16 load); linear-phase crossovers (X3) open |
 
 ## Resume
 
 - Livemotion fork (`livemotionch/mxl-audio-mixer`): 1.7.3-lm.1 adds tally over IS-07
-  (lm-mxl-stack `docs/tally-is07.md`, phase 4); releases `vX.Y.Z-lm.N`, work branches `lm/**`.
+  (lm-mxl-stack `docs/tally-is07.md`, phase 4); 1.7.3-lm.2 audio players and the audio pool
+  (lm-mxl-stack `docs/audio-player.md` §4); releases `vX.Y.Z-lm.N`, work branches `lm/**`.
 - 1.7.3 is released (2026-12-03; tag `v1.7.3` = `62c5113`). Release notes and image digest:
   `docs/release-notes/1.7.3.md`. Earlier: `docs/release-notes/`.
 - Environment: `docs/development.md`.
@@ -2719,3 +2721,23 @@ menu beside its button, A1), `CheckModal.vue` (the tick dialogs, A6, A7, A10–A
 | D330 | A strip's tally is its input's IS-07 tally (the first input its active input set reads) while one of the input's two tally receivers is activated; its `tally_index` (TSL) is ignored then and used again when both are deactivated. Program = on air (AFV), Preview = green. | The tally of the Source the input carries, without a tally index plan; TSL stays for the mixer without the stack. |
 | D331 | A lost IS-07 link (12 s silent or the WebSocket fails) holds the last Program/Preview of that receiver and reports `link: "lost"`; a re-activation to another source starts off; a deactivation is off with `link: "none"`. | D58 (closing every AFV strip because the tally source restarted would cut the programme); no stale value from another source. |
 | D332 | `tally_state {program, preview, link, path}` per strip with a tally and per input with an activated receiver in `GET /api/v1/tally` and the status; the existing `on_air`/`preview` are the tally the strip acts on; histogram `tally_latency_seconds` (receipt − `creation_timestamp`, 1 ms … 2.56 s). The logic editor's `tally` block stays on TSL indexes. | The tally contract's status (§4.2.1); what the console shows is what AFV acts on. |
+
+## 1.7.3-lm.2 (Livemotion fork): audio players
+
+lm-mxl-stack `docs/audio-player.md` §4 and its API contract with the stack's audio-mixer UI service.
+`src/player/` (pool, decode, reader, the control side), `src/engine/player.rs` (the DSP side),
+`src/player_api.rs` (REST, generic over a host so it is tested without MXL), `src/mix/player.rs`
+(players and carts in the show), `Patch::Player`. Not in this step: logic actions and triggers for the
+players, snapshot recall of the loaded clips, export with media (`?media=true`).
+
+#### Decisions
+
+| ID | Decision | Reason |
+| --- | --- | --- |
+| D333 | (Livemotion fork) Players `pl-1` … `pl-n` (n ≤ 16) are engine inputs `inputs + MAX_TALK + slot`, two channels each, read by `Patch::Player {player, channel}` (untagged `{"player", "channel"}`). Their count, names, load mode, crossfade, loaded clip and the cart pages are `players` / `carts` of the mix (left out while empty: an older show loads unchanged, with no players; a new show has 4). The loaded clip is written into the mix without a new revision (saved like a fader move); the transport is operating state. A player strip has no tally and no AFV node. A player channel is saved as `null` in `patch` (and `patch_exact`) with the whole patch in `patch_players` / `patch_b_players`, restored on load. | A plan reads a player like an input, so no new step type; `Patch` is an untagged enum that 1.7.3-lm.1 cannot repair, so it must never see `{"player"}` (it restores `patch_exact` and drops the unknown fields). |
+| D334 | Clips are decoded once at upload (symphonia 0.5; Ogg Opus with libopus, as symphonia 0.5 has none), resampled with rubato's FFT resampler (`FftFixedInOut`, an even number of the rates' smallest chunks so its delay is whole samples; the delay removed; length `round(n·48000/rate)`), measured as heard (a mono clip as two equal channels) and stored as float32 PCM, `c-<n>.json` and `c-<n>.peaks.json` in `<MIXER_STATE_DIR>/pool/`; `c-<n>` never reused (`pool.json`). The upload is a raw body up to the pool limit (axum's 2 MB default raised on that route); the limit counts decoded bytes, reserved before the files are written outside the control lock. | Playback never decodes; one format and rate for the DSP thread. |
+| D335 | Clips under 30 s are in RAM whole; longer ones have their first second at the in point and at the loop point in RAM. A session starts with a head (the cached one, else 1 s read on the control side) and a ring the one reader thread fills 2 s ahead in play order (the loop wrap included, from RAM where a head covers it; it follows the shared loop switch). The voice counts frames played; after an empty ring (one underrun per block with missing frames) the frames that come late are skipped, so the position stays right. | `play` in the next block for any clip without decoding or file access on the DSP thread; one reader thread for every player. |
+| D336 | Commands act at a block's start. `stop` and `cue` are new sessions (a playing one is cut with a 10 ms fade); `pause` fades 10 ms and keeps the position where the fade ended, a resume fades in 10 ms; a load while playing plays the new clip (cut: the old one fades in 10 ms; crossfade: equal power over `crossfade_ms`). `fade` uses the clip's curve, then the control side stops at the in point. A natural end leaves the player stopped at the out point (`play` then starts at the in point). Clip fades are by position: the fade in before the first loop only, the fade out only without a loop, ending at 0 at the out point. | Sample-exact and click-free; the same rules for clips in RAM and streamed. |
+| D337 | The end action `next` plays the next key of the cart page the clip was played from (on that key's player), from the control tick (10 ms) after the end; a key with nothing or the page's end stops. | A simple sequence without the DSP thread knowing the carts. |
+| D338 | Events: `players` (with `index`, the sample clock of the block the state is from, read under a sequence lock) on connect, after every transport change and every 100 ms while one plays or its state moved; `pool` on every pool change; `carts` when a mix push changes them. Transport answers wait until the DSP thread ran the command (two blocks, at most 50 ms). | The stack's UI shows the state the audio has. |
+

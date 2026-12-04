@@ -703,6 +703,34 @@ The control room is a dedicated part of the engine and UI, not just another bus.
 - A vision mixer may do AFV for its own programme audio. The mixer's AFV is for
   productions where the audio console owns the programme mix.
 
+### 10.4 Audio players and the audio pool (Livemotion fork, 1.7.3-lm.2)
+
+Concept: lm-mxl-stack `docs/audio-player.md` §4; decisions D333–D338.
+
+- **Pool:** clips uploaded once (`POST /api/v1/pool/clips`, the raw file, at most
+  `MIXER_POOL_MB`), decoded (symphonia: WAV/BWF, AIFF, FLAC, MP3, AAC/M4A, Ogg Vorbis;
+  libopus: Ogg Opus), resampled to 48 kHz (rubato), measured (EBU R128, LRA, true
+  peak, as heard) and stored as float32 in `<MIXER_STATE_DIR>/pool/`; mono or stereo
+  only. Per clip non-destructive in/out and loop points, fades with a curve (linear,
+  equal-power, dB, S-curve), gain (normalise), loop and end action (stop / next key).
+- **Players:** `pl-1` … `pl-16` (a new show has 4), engine inputs after the talkback
+  slots (`inputs + MAX_TALK + slot`); a strip channel reads one by
+  `{"player", "channel"}` (`Patch::Player`). A player strip has no tally and AFV does
+  not act on it. Transport: load (cut, or crossfade by the player's load mode), play,
+  pause, stop (in point), cue, fade, loop, unload; sample-exact at the next block, a
+  loop without a fade at the seam.
+- **Real time:** the DSP thread reads no file and allocates nothing: clips under 30 s
+  are in RAM, longer ones play their first second (and the loop point's) from RAM and
+  the rest from a ring one reader thread fills 2 s ahead; an empty ring is silence, an
+  underrun, the position kept.
+- **Carts:** named pages of keys (clip, player); a key plays (or stops) its clip.
+- **State:** players (count, names, load mode, crossfade, the loaded clip) and carts
+  are in the show, the transport is not (not in the history); after a restart every
+  player is stopped at its in point with its clip loaded. Events `players` (10 Hz while
+  playing, with the sample clock), `pool`, `carts`.
+- Out of scope in this step: logic blocks for the players, snapshot recall of the
+  loaded clips, export with media.
+
 ---
 
 ## 11. Logic editor ("if this then that")
@@ -979,7 +1007,9 @@ unchanged and old clients keep working: every new field has a default that is no
 - Saved state of a newer version (a rollback) loads without what this version does
   not know: unknown fields and entries of unknown types are dropped and reported
   (`load_warnings` in the status, a UI banner), the original file is kept
-  (`mix.json.newer`). The API stays strict (D279).
+  (`mix.json.newer`). The API stays strict (D279). Strip channels that read an audio
+  player (fork, D333) are saved as `null` with the exact patch in `patch_players` /
+  `patch_b_players`, so 1.7.3-lm.1 loads them as unpatched.
 
 ### 12.6 Widgets for operator screens
 
@@ -1123,6 +1153,7 @@ silence, each once; 1.5 also counted the late wake before them), `dsp_wake_late_
 (block time / block period), `plan_swaps_total`, `plan_compile_seconds`,
 `input_late_samples_total{input}`, `input_lag_ms{input}`, `output_blocks_total`,
 `signals`, `nodes{type}`, `loudness_lufs{signal,window}`, `true_peak_dbtp{signal}`,
+`player_underruns_total{player}`, `pool_bytes`, `players_playing` (fork, D333),
 `vad_active{signal}`, `remote_link_up{peer}`,
 `remote_link_rtt_ms{peer}`, `logic_ticks_total`, `logic_actions_total{graph}`,
 `dsp_realtime` (0/1: the DSP thread runs `SCHED_FIFO`), process CPU/memory.
