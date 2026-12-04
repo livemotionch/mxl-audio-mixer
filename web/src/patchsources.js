@@ -2,7 +2,8 @@
 // direct out (post-fader, the published tap, and each direct-out block of its chain) and every virtual
 // output, by their stable ids, channel by channel. They are read in the same block, without extra delay.
 // The server refuses a choice that would close a feedback loop and says which loop; the list marks those
-// it can see coming. A patch point here is { signal, tap?, channel } or { output, channel }.
+// it can see coming. A patch point here is { signal, tap?, channel }, { output, channel } or an audio player's
+// { player, channel } (Livemotion fork, D333: channel 1 = L, 2 = R).
 import { channelLabels } from "./console.js";
 import { buses, live, reaches, strips } from "./store.js";
 
@@ -13,6 +14,7 @@ export function signalPatchKey(p) {
   if (!p) return "";
   if ("signal" in p) return `s:${p.signal}|${tapText(p.tap)}|${p.channel}`;
   if ("output" in p) return `o:${p.output}|${p.channel}`;
+  if ("player" in p) return `p:${p.player}|${p.channel}`;
   return "";
 }
 
@@ -29,19 +31,33 @@ export function signalPatchOf(value) {
     const [output, channel] = value.slice(2).split("|");
     return { output, channel: Number(channel) };
   }
+  if (value?.startsWith("p:")) {
+    const [player, channel] = value.slice(2).split("|");
+    return { player, channel: Number(channel) };
+  }
   return null;
+}
+
+/** An audio player's name (the show's), else its id. */
+export const playerName = (id, players = live.mix?.players) => (players || []).find((p) => p.id === id)?.name || id;
+
+/** "Player 1 L" / "Player 1 R" (channel 1 = L, 2 = R). */
+export function playerPatchText(p, players) {
+  return `${playerName(p.player, players)} ${p.channel === 1 ? "L" : p.channel === 2 ? "R" : p.channel}`;
 }
 
 /** Short text of a signal or virtual-output patch point. */
 export function signalPatchText(p) {
   const name = (id) => [...strips.value, ...buses.value].find((s) => s.id === id)?.name || id;
   if ("signal" in p) return `${name(p.signal)}${p.tap ? ` ${typeof p.tap === "object" ? p.tap.after : p.tap}` : ""}·${p.channel}`;
+  if ("player" in p) return playerPatchText(p);
   return `out ${p.output}·${p.channel}`;
 }
 
 /** The signal a point reads from the mix (a virtual output: what feeds it), or null. */
 function readSignal(p) {
   if ("signal" in p) return p.signal;
+  if ("player" in p) return null;
   const v = (live.status?.virtual_outputs || []).find((o) => (o.key || String(o.slot)) === p.output);
   return v?.source && "signal" in v.source ? v.source.signal : null;
 }
@@ -76,6 +92,16 @@ export function signalSources(strip) {
   for (const v of live.status?.virtual_outputs || []) {
     const output = v.key || String(v.slot);
     add(`${v.label || output} (virtual output)`, channelLabels(v.format).length, (channel) => ({ output, channel }), loops(readSignal({ output })));
+  }
+  // Audio players (D333): stereo, never a loop.
+  for (const pl of live.mix?.players || []) {
+    groups.push({
+      label: `${pl.name} (player)`,
+      points: [1, 2].map((channel) => {
+        const p = { player: pl.id, channel };
+        return { value: signalPatchKey(p), text: playerPatchText(p), point: p, disabled: false, title: "" };
+      }),
+    });
   }
   return groups;
 }

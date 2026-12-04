@@ -23,6 +23,11 @@ check("past the last input, or without the input list, on the same input", () =>
   assert.deepEqual(linkedPatch(6, at(10, 1), inputs), [at(10, 1), at(10, 2), at(10, 3), at(10, 4), at(10, 5), at(10, 6)]);
   assert.deepEqual(linkedPatch(3, at(6, 2)), [at(6, 2), at(6, 3), at(6, 4)]);
 });
+check("an audio player's L follows with its R (Livemotion fork, D333)", () => {
+  const l = { player: "pl-1", channel: 1 };
+  assert.deepEqual(linkedPatch(2, l, inputs), [l, { player: "pl-1", channel: 2 }]);
+  assert.equal(isLinked([l, { player: "pl-1", channel: 2 }], inputs), true);
+});
 check("signals and virtual outputs follow on the same source", () => {
   const p = { signal: "main", tap: "pre-fader", channel: 1 };
   assert.deepEqual(linkedPatch(2, p, inputs), [p, { ...p, channel: 2 }]);

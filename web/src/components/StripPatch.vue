@@ -38,7 +38,7 @@ const ownPatch = computed(() => patchOf(own.value));
 
 function patchValue(p) {
   if (!p) return "";
-  if ("signal" in p || "output" in p) return signalPatchKey(p);
+  if ("signal" in p || "output" in p || "player" in p) return signalPatchKey(p);
   return "talkback" in p ? `t:${p.talkback}` : `${p.input}:${p.channel}`;
 }
 function pointOf(value) {
