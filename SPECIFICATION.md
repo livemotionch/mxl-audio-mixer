@@ -700,6 +700,13 @@ The control room is a dedicated part of the engine and UI, not just another bus.
   AFV opens; Preview: green) and ignore their TSL tally index; a lost link holds the last
   state and is shown. Status per strip and input: `tally_state {program, preview, link,
   path}`; metric `tally_latency_seconds`.
+- **AFV fades (Livemotion fork):** every AFV fade is equal power (gain sin(p·π/2) over a
+  position p, 0 closed at −∞, 1 open); a tally change, a new depth or a new transition time
+  mid-fade goes on from the current position. A transition time per mixer
+  (`afv_transition_ms`, 0–10 000 ms, in the show; `GET`/`PUT /api/v1/afv`) makes a fade a
+  speed (the whole way 0 dB ↔ −∞, both ways) instead of the strips' fade times. A send
+  from a strip chooses `afv: follow | ignore` (unset: post-fader follows, pre-fader does
+  not); monitoring (PFL, AFL, control room) never gets the AFV gain.
 - A vision mixer may do AFV for its own programme audio. The mixer's AFV is for
   productions where the audio console owns the programme mix.
 

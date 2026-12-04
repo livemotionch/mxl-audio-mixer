@@ -18,7 +18,7 @@ use std::hash::{Hash, Hasher};
 
 use super::chain::{Category, Proc, ProcKind};
 use super::format::{pan_gains, stereo_matrix, width_matrix, Format, Laws};
-use super::model::{Db, InputSet, Kind, Mix, MonitorFeed, OutputSource, Patch, Tap};
+use super::model::{Db, InputSet, Kind, Mix, MonitorFeed, OutputSource, Patch, SendAfv, Tap};
 use super::room::{channel_gains, check_matrix, Monitor, SoloKind, Source};
 use super::talkback::{destination_gains, dims_control_room, MicInfo, Talking};
 use crate::engine::plan::{NodeId, Plan, PlanBuilder, Processor, Span, Step, MAX_NODE_VALUES};
@@ -56,7 +56,8 @@ pub struct Compiler {
     ids: HashMap<String, NodeId>,
     /// The signal and tap the analyser (spectrum, goniometer) reads, if any.
     pub analysis: Option<(String, Tap)>,
-    /// The gain of each AFV strip's AFV node (1 open, its depth closed).
+    /// The target position of each AFV strip's AFV node (D340: 1 open, the
+    /// position of its depth closed; the gain is sin(p·π/2)).
     pub afv: HashMap<String, f32>,
     /// The gain of each auto node per channel (auto-level × auto-mix × ducking,
     /// §8; 1 when absent or of another width).
@@ -158,7 +159,8 @@ fn build_solo_bus(
         let (Some(t), Some(from)) = (taps.get(id), mix.tap_format(id, &tap)) else {
             continue;
         };
-        let src = t.get(&tap).0;
+        // Monitoring never gets audio-follows-video (D342).
+        let src = t.dry(&tap).0;
         let w = width_matrix(from, Format::Stereo, &laws);
         let coefficients = c.b.coefficients(&w);
         let gain = match kind {
@@ -234,9 +236,43 @@ struct Taps {
     meter: Span,
     /// Hash of the chain's structure: a change rewires the signal's outputs.
     chain: u64,
+    /// A strip with audio-follows-video on (D342): the taps above are with
+    /// its AFV gain; these are the ones after the fader stage without it.
+    afv: Option<AfvTaps>,
+}
+
+/// An AFV strip's taps after its fader stage without the AFV gain (D342), and
+/// its position node.
+#[derive(Clone)]
+struct AfvTaps {
+    node: u32,
+    after: Vec<(String, Span)>,
+    post: Span,
+    pan: Span,
 }
 
 impl Taps {
+    /// `tap` without the strip's AFV gain (the same as [`Taps::get`] before
+    /// the fader stage, or without AFV).
+    fn dry(&self, tap: &Tap) -> (Span, usize) {
+        let (span, latency) = self.get(tap);
+        let Some(a) = &self.afv else {
+            return (span, latency);
+        };
+        let dry = match tap {
+            Tap::PostFader => Some(a.post),
+            Tap::PostPan => Some(a.pan),
+            Tap::After(id) => a.after.iter().find(|(n, _)| n == id).map(|(_, s)| *s),
+            _ => None,
+        };
+        (dry.unwrap_or(span), latency)
+    }
+
+    /// Whether `tap` carries the strip's AFV gain (after its fader stage).
+    fn with_afv(&self, tap: &Tap) -> bool {
+        self.afv.is_some() && self.dry(tap).0 != self.get(tap).0
+    }
+
     fn get(&self, tap: &Tap) -> (Span, usize) {
         let total = self.post.1;
         match tap {
@@ -296,6 +332,8 @@ struct Build<'a> {
     extra_meters: Vec<(String, u32, usize)>,
     /// Inserts' round-trip probes: (output key, send meter, return meter, signature).
     probes: Vec<(String, u32, u32, u64)>,
+    /// The AFV position nodes, moved on at the plan's end (`Step::Advance`).
+    afv_nodes: Vec<u32>,
 }
 
 impl Build<'_> {
@@ -318,6 +356,31 @@ impl Build<'_> {
             },
         );
         index
+    }
+
+    /// The AFV position node `key` at `p` (D340).
+    fn curve_node(&mut self, key: String, p: f32) -> u32 {
+        let id = self.id(&key);
+        let signature = hash((&key, "afv-position"));
+        let index = self.b.curve_node(id, p, self.ramp);
+        signature.hash(&mut self.structure);
+        self.nodes.insert(
+            id,
+            LayoutNode {
+                index,
+                signature,
+                values: vec![p],
+            },
+        );
+        self.afv_nodes.push(index);
+        index
+    }
+
+    /// `src` × the AFV gain of position node `node` (D342); returns the output.
+    fn afv_gain(&mut self, node: u32, src: Span) -> Span {
+        let dst = self.b.buffers(src.len as usize);
+        self.b.step(Step::CurveGain { node, src, dst });
+        dst
     }
 
     /// Add a processor of `kind` keyed `key`; returns its index.
@@ -419,10 +482,7 @@ impl Build<'_> {
     /// The fader stage on `src`: (where the strip's meter reads, its output).
     fn fader_stage(&mut self, stage: &FaderStage, src: Span) -> (Span, Span) {
         let (k, sig, v) = &stage.fader;
-        let mut level = self.gain(k.clone(), sig, v.clone(), src);
-        if let Some((k, sig, v)) = &stage.afv {
-            level = self.gain(k.clone(), sig, v.clone(), level);
-        }
+        let level = self.gain(k.clone(), sig, v.clone(), src);
         let out = match &stage.mute {
             Some((k, sig, v)) => self.gain(k.clone(), sig, v.clone(), level),
             None => level,
@@ -479,6 +539,7 @@ impl Build<'_> {
             open: true,
             chain: hash(shape),
             downmix_set: None,
+            afv: false,
         });
         let Some(input) = return_input else {
             return src;
@@ -625,10 +686,18 @@ impl Build<'_> {
         let marked = chain.iter().any(|p| p.kind == (ProcKind::Fader {}));
         let mut pre_fader = None;
         let mut meter = None;
+        // Where the fader stage ran: `after` entries and endpoints from there
+        // on, and a VAD read after it, are after the fader (D342).
+        let mut faded: Option<(usize, usize)> = None;
+        let mut vad_after = false;
         // The fader stage on `cur`, and the default auto gain (no automixer
         // node) before it, or after it on a strip made since 1.7.0.
         let auto_after = stage.is_some_and(|s| s.auto_after);
-        let mut fader = |b: &mut Self, cur: &mut Span, vad: &mut Option<Span>, latency: usize| {
+        let mut fader = |b: &mut Self,
+                         cur: &mut Span,
+                         vad: &mut Option<Span>,
+                         latency: usize,
+                         vad_after: &mut bool| {
             let default_auto = auto.as_ref().filter(|_| !explicit_auto);
             if let (Some((key, format, sig)), false) = (default_auto, auto_after) {
                 *vad = Some(*cur);
@@ -644,6 +713,7 @@ impl Build<'_> {
             // a closed fader has no voice to detect.
             if let (Some((key, format, sig)), true) = (default_auto, auto_after) {
                 *vad = Some(*cur);
+                *vad_after = true;
                 *cur = b.auto_node(key, signal, *format, *sig, *cur);
             }
         };
@@ -655,7 +725,10 @@ impl Build<'_> {
                 continue;
             }
             if p.kind == (ProcKind::Fader {}) {
-                fader(self, &mut cur, &mut vad, latency);
+                if stage.is_some() {
+                    faded = Some((after.len(), self.endpoints.len()));
+                }
+                fader(self, &mut cur, &mut vad, latency, &mut vad_after);
                 after.push((p.id.clone(), cur, latency));
                 continue;
             }
@@ -669,6 +742,7 @@ impl Build<'_> {
                 ProcKind::Auto {} => {
                     if let (Some((key, format, sig)), false) = (&auto, p.bypass) {
                         vad = Some(cur);
+                        vad_after = faded.is_some();
                         cur = self.auto_node(key, signal, *format, *sig, cur);
                     }
                 }
@@ -700,6 +774,7 @@ impl Build<'_> {
                         open: !p.bypass,
                         chain: hash((commit_samples, &p.id, pre_trim)),
                         downmix_set: downmix_set.clone(),
+                        afv: faded.is_some(),
                     });
                 }
                 ProcKind::Insert { .. } => {
@@ -714,7 +789,10 @@ impl Build<'_> {
             after.push((p.id.clone(), cur, latency));
         }
         if !marked {
-            fader(self, &mut cur, &mut vad, latency);
+            if stage.is_some() {
+                faded = Some((after.len(), self.endpoints.len()));
+            }
+            fader(self, &mut cur, &mut vad, latency, &mut vad_after);
         }
         let at = |pos: usize| -> (Span, usize) {
             if pos == 0 {
@@ -733,7 +811,9 @@ impl Build<'_> {
             meter: meter.unwrap_or(cur),
             post: (cur, latency),
             vad: vad.unwrap_or(pre_fader.0),
+            vad_after: vad.is_some() && vad_after,
             after,
+            faded,
         }
     }
 }
@@ -745,7 +825,6 @@ struct FaderStage {
     /// not before it: strips made since 1.7.0 (`Strip::auto_after_fader`).
     auto_after: bool,
     fader: (String, u64, Vec<f32>),
-    afv: Option<(String, u64, Vec<f32>)>,
     mute: Option<(String, u64, Vec<f32>)>,
 }
 
@@ -763,6 +842,10 @@ struct ChainOut {
     post: (Span, usize),
     /// Where the VAD reads (the auto gain's input).
     vad: Span,
+    /// The VAD reads after the fader stage.
+    vad_after: bool,
+    /// Where the fader stage ran: (its first `after` entry, its first endpoint).
+    faded: Option<(usize, usize)>,
 }
 
 /// A direct out or an insert send (C4, C5): published as output `key`.
@@ -779,6 +862,9 @@ struct Endpoint {
     /// A direct out's down-mix preset into a narrower `to` (C3); `None`: the
     /// mix's default.
     downmix_set: Option<String>,
+    /// A direct out picked up after the fader stage: with the strip's AFV
+    /// gain (D342).
+    afv: bool,
 }
 
 /// A control-room source (a signal at its default tap, or an input as
@@ -793,7 +879,8 @@ fn room_source(
         Source::Signal(id) => {
             let tap = mix.default_tap(id);
             let (t, from) = (taps.get(id)?, mix.tap_format(id, &tap)?);
-            Some((t.get(&tap).0, from, id.clone(), t.chain))
+            // Monitoring never gets audio-follows-video (D342).
+            Some((t.dry(&tap).0, from, id.clone(), t.chain))
         }
         Source::Input(i) => {
             let pin = c.b.buffers(2);
@@ -843,6 +930,7 @@ impl Compiler {
             endpoints: Vec::new(),
             extra_meters: Vec::new(),
             probes: Vec::new(),
+            afv_nodes: Vec::new(),
         };
         let mut taps: HashMap<String, Taps> = HashMap::new();
         let mut meters = Vec::new();
@@ -1128,10 +1216,6 @@ impl Compiler {
                         })
                         .collect();
                     let shape = hash((format_name(s.format), chain_sig));
-                    let afv = (s.afv.is_some_and(|a| a.enabled) && !s.reads_player()).then(|| {
-                        let g = c.compiler.afv.get(&s.id).copied().unwrap_or(0.0);
-                        (format!("strip/{}/afv", s.id), shape, vec![g; n])
-                    });
                     let silenced = mix.silenced(&s.id, s.mute, &vca_effects, &grouped);
                     let open = (0..n)
                         .map(|ch| {
@@ -1145,7 +1229,6 @@ impl Compiler {
                     let stage = FaderStage {
                         auto_after: s.auto_after_fader,
                         fader: (format!("strip/{}/fader", s.id), shape, fader),
-                        afv,
                         mute: Some((format!("strip/{}/mute", s.id), shape, open)),
                     };
                     let first_endpoint = c.endpoints.len();
@@ -1160,10 +1243,30 @@ impl Compiler {
                         auto,
                         Some(&stage),
                     );
-                    c.vad_tap(&s.id, out.vad);
+                    // Audio-follows-video (D342): the chain runs without it; the
+                    // AFV gain (a position node, D340) is applied to what is
+                    // taken after the fader stage: the meter, the taps (sends
+                    // choose, D341), the direct outs there, a VAD there.
+                    // AFV does not act on a player strip (D333).
+                    let afv_node =
+                        (s.afv.is_some_and(|a| a.enabled) && !s.reads_player()).then(|| {
+                            let p = c.compiler.afv.get(&s.id).copied().unwrap_or(0.0);
+                            c.curve_node(format!("strip/{}/afv", s.id), p)
+                        });
+                    let vad = match afv_node {
+                        Some(node) if out.vad_after && c.compiler.vad_slots.contains_key(&s.id) => {
+                            c.afv_gain(node, out.vad)
+                        }
+                        _ => out.vad,
+                    };
+                    c.vad_tap(&s.id, vad);
                     // Its direct outs and insert sends start at what it reads (D1).
-                    for e in &mut c.endpoints[first_endpoint..] {
-                        e.latency += input_latency;
+                    for i in first_endpoint..c.endpoints.len() {
+                        c.endpoints[i].latency += input_latency;
+                        if let (Some(node), true) = (afv_node, c.endpoints[i].afv) {
+                            let src = c.endpoints[i].src;
+                            c.endpoints[i].src = c.afv_gain(node, src);
+                        }
                     }
                     let post = out.post.0;
                     // The L/R panner (A5): mono and stereo strips to stereo; a
@@ -1217,24 +1320,59 @@ impl Compiler {
                     };
                     // A strip read from signals starts at their latency (D1).
                     let shift = |(s, l): (Span, usize)| (s, l + input_latency);
+                    let mut after: Vec<(String, Span, usize)> = out
+                        .after
+                        .into_iter()
+                        .map(|(i, s, l)| (i, s, l + input_latency))
+                        .collect();
+                    let (mut post, mut pan, mut meter) = (out.post, pan, out.meter);
+                    let afv = match (afv_node, out.faded) {
+                        (Some(node), Some((first, _))) => {
+                            let dry = AfvTaps {
+                                node,
+                                after: after[first..]
+                                    .iter()
+                                    .map(|(i, s, _)| (i.clone(), *s))
+                                    .collect(),
+                                post: post.0,
+                                pan,
+                            };
+                            // The same span twice (a node that passes the
+                            // signal through) gets one gain.
+                            let mut wet: Vec<(Span, Span)> = Vec::new();
+                            let mut with = |c: &mut Build, src: Span| -> Span {
+                                if let Some((_, w)) = wet.iter().find(|(d, _)| *d == src) {
+                                    return *w;
+                                }
+                                let w = c.afv_gain(node, src);
+                                wet.push((src, w));
+                                w
+                            };
+                            for a in &mut after[first..] {
+                                a.1 = with(&mut c, a.1);
+                            }
+                            post.0 = with(&mut c, post.0);
+                            pan = with(&mut c, pan);
+                            meter = with(&mut c, meter);
+                            Some(dry)
+                        }
+                        _ => None,
+                    };
                     Taps {
                         input,
                         input_latency,
                         chain_in,
-                        after: out
-                            .after
-                            .into_iter()
-                            .map(|(i, s, l)| (i, s, l + input_latency))
-                            .collect(),
+                        after,
                         pre_eq: shift(out.named[0]),
                         post_eq: shift(out.named[1]),
                         pre_dynamics: shift(out.named[2]),
                         post_dynamics: shift(out.named[3]),
                         pre_fader: shift(out.pre_fader),
-                        post: shift(out.post),
+                        post: shift(post),
                         pan,
-                        meter: out.meter,
+                        meter,
                         chain: chain_sig,
+                        afv,
                     }
                 }
                 Some(Kind::Bus) => {
@@ -1254,7 +1392,8 @@ impl Compiler {
                                 .map(|(_, span)| (*span, 0, 0));
                         }
                         let t = taps.get(&s.from)?;
-                        let (span, lat) = t.get(&s.tap);
+                        // Without AFV: the send applies it if it follows (D341).
+                        let (span, lat) = t.dry(&s.tap);
                         Some((span, lat, t.chain))
                     };
                     let most = into
@@ -1274,15 +1413,26 @@ impl Compiler {
                         // so does the strip's surround panner (A6) without one.
                         let pan = mix.send_pan(send).filter(|_| !send.block_delay);
                         if let (Some((_, tap, f, _)), Some(t)) = (&pan, taps.get(&send.from)) {
-                            src = t.get(tap).0;
+                            src = t.dry(tap).0;
                             from = *f;
                         }
                         let surround = mix.strip_surround(send);
                         let surround_on = surround.is_some();
                         if let (Some((tap, f, _)), Some(t)) = (&surround, taps.get(&send.from)) {
-                            src = t.get(tap).0;
+                            src = t.dry(tap).0;
                             from = *f;
                         }
+                        // Audio-follows-video (D341): `follow` wherever it taps,
+                        // `ignore` never, unset after the fader stage only.
+                        let afv = taps.get(&send.from).and_then(|t| {
+                            let a = t.afv.as_ref()?;
+                            let follows = match send.afv {
+                                Some(SendAfv::Follow) => true,
+                                Some(SendAfv::Ignore) => false,
+                                None => t.with_afv(&send.tap),
+                            };
+                            follows.then_some(a.node)
+                        });
                         let comp = if bus.compensate && !send.block_delay {
                             most - lat
                         } else {
@@ -1402,15 +1552,25 @@ impl Compiler {
                                 src_chain,
                                 pan.is_some(),
                                 surround_on,
+                                afv.is_some(),
                             ),
                             vec![gain],
                         );
                         for src in parts {
-                            c.b.step(Step::Send {
-                                node,
-                                src,
-                                dst: sum,
-                                coefficients,
+                            c.b.step(match afv {
+                                Some(curve) => Step::SendCurve {
+                                    node,
+                                    curve,
+                                    src,
+                                    dst: sum,
+                                    coefficients,
+                                },
+                                None => Step::Send {
+                                    node,
+                                    src,
+                                    dst: sum,
+                                    coefficients,
+                                },
                             });
                         }
                     }
@@ -1427,7 +1587,6 @@ impl Compiler {
                             hash((format_name(bus.format), chain_sig)),
                             vec![fader; n],
                         ),
-                        afv: None,
                         mute: None,
                     };
                     let first_endpoint = c.endpoints.len();
@@ -1513,6 +1672,7 @@ impl Compiler {
                         pan: post,
                         meter: post,
                         chain: chain_sig,
+                        afv: None,
                     }
                 }
                 None => continue,
@@ -1602,7 +1762,8 @@ impl Compiler {
                     let tap = mix.default_tap(id);
                     match (taps.get(id), mix.tap_format(id, &tap)) {
                         (Some(t), Some(from)) => {
-                            let (span, latency) = t.get(&tap);
+                            // Monitoring never gets audio-follows-video (D342).
+                            let (span, latency) = t.dry(&tap);
                             source_latency = latency;
                             Some((span, from, id.clone(), t.chain))
                         }
@@ -1807,6 +1968,7 @@ impl Compiler {
                 open: true,
                 chain: hash((t.chain, &tap)),
                 downmix_set: None,
+                afv: false,
             });
         }
         endpoints.append(&mut c.endpoints);
@@ -1969,7 +2131,8 @@ impl Compiler {
             else {
                 continue;
             };
-            let src = t.get(&s.tap).0;
+            // Without AFV: the send applies it if it follows (D341).
+            let src = t.dry(&s.tap).0;
             c.b.step(Step::HoldIn { proc: *proc, src });
         }
 
@@ -1980,6 +2143,11 @@ impl Compiler {
                 c.b.step(Step::Analyse { src });
                 (signal, &tap).hash(&mut c.structure);
             }
+        }
+
+        // The AFV position nodes move on once every step that reads them ran.
+        for node in std::mem::take(&mut c.afv_nodes) {
+            c.b.step(Step::Advance { node });
         }
 
         let structure = c.structure.finish();
@@ -2001,7 +2169,7 @@ impl Compiler {
 mod tests {
     use super::*;
     use crate::engine::plan::{InputSource, OutputSink};
-    use crate::mix::model::{Bus, Output, PatchPoint, Send, Strip};
+    use crate::mix::model::{Bus, Output, PatchPoint, Send, SendAfv, Strip};
 
     struct Inputs(Vec<Vec<Vec<f32>>>);
     impl InputSource for Inputs {
@@ -2096,6 +2264,7 @@ mod tests {
             phase: false,
             block_delay: false,
             pan: None,
+            afv: None,
         }
     }
 
@@ -2979,30 +3148,187 @@ mod tests {
         assert!(close(l[47], 0.1) && close(l[95], 0.1) && l[0] > 0.1 + 0.4 * h);
     }
 
+    /// What a plan writes: outputs (first sample of channel 0 per slot) and
+    /// meters (first sample of channel 0 per meter slot).
+    #[derive(Default)]
+    struct Heard {
+        out: HashMap<usize, f32>,
+        meter: HashMap<usize, f32>,
+    }
+    impl OutputSink for Heard {
+        fn write(&mut self, slot: usize, channel: usize, _: usize, samples: &[f32]) {
+            if channel == 0 {
+                self.out.insert(slot, samples[0]);
+            }
+        }
+        fn meter(&mut self, _: u32, slot: usize, chans: &[&[f32]]) {
+            self.meter.insert(slot, chans[0][0]);
+        }
+    }
+
+    /// A mono strip `vox` (0.5) with AFV into bus `pre` (pre-fader) and bus
+    /// `post` (post-fader), published at slots 3 and 4, its own output
+    /// (post-fader) at 5, AFL on it.
+    fn afv_mix() -> Mix {
+        let mut m = Mix::default();
+        m.strips.push(strip("vox", Format::Mono, 1));
+        m.strips[0].afv = Some(crate::mix::model::Afv {
+            enabled: true,
+            depth_db: Db(f64::NEG_INFINITY),
+            fade_in_ms: 100.0,
+            fade_out_ms: 500.0,
+        });
+        m.buses.push(bus("pre", Format::Mono));
+        m.buses.push(bus("post", Format::Mono));
+        m.sends.push(send("vox", "pre", Tap::PreFader));
+        m.sends.push(send("vox", "post", Tap::PostFader));
+        for signal in ["pre", "post", "vox"] {
+            m.outputs.push(Output {
+                signal: signal.into(),
+                format: None,
+                commit_samples: None,
+                tap: None,
+            });
+        }
+        m
+    }
+
+    /// (pre bus, post bus, the strip's output, its meter, the AFL solo bus)
+    /// with the AFV position at `p`.
+    fn afv_heard(m: &Mix, p: f32) -> (f32, f32, f32, f32, f32) {
+        let mut compiler = Compiler::default();
+        compiler.afv.insert("vox".into(), p);
+        compiler.solo = [("vox".to_string(), SoloKind::Afl)].into();
+        let slots = HashMap::from([
+            ("pre".to_string(), 3),
+            ("post".to_string(), 4),
+            ("vox".to_string(), 5),
+        ]);
+        let mut c = compiler.compile(m, 48, 0, &slots, &HashMap::new());
+        let inputs = Inputs(vec![vec![vec![0.5; 48]]]);
+        let mut h = Heard::default();
+        c.plan.process(0, &inputs, &mut h);
+        let meter = |id: &str| {
+            let slot = c.meters.iter().find(|(s, _, _)| s == id).unwrap().1;
+            h.meter[&(slot as usize)]
+        };
+        (h.out[&3], h.out[&4], h.out[&5], meter("vox"), meter("solo"))
+    }
+
     #[test]
-    fn afv_adds_a_gain_after_the_fader() {
+    fn afv_is_a_position_node_and_its_gain_is_taken_after_the_fader() {
         let mut compiler = Compiler::default();
         let base = mix();
         let a = compile(&mut compiler, &base, 48);
         assert!(compiler.node_id("strip/vox/afv").is_none());
         let mut with = base.clone();
-        with.strips[0].afv = Some(crate::mix::model::Afv {
-            enabled: true,
-            depth_db: Db(-20.0),
-            fade_in_ms: 100.0,
-            fade_out_ms: 500.0,
-        });
-        compiler.afv.insert("vox".into(), 0.1);
+        with.strips[0].afv = afv_mix().strips[0].afv;
+        compiler.afv.insert("vox".into(), 0.25);
         let b = compile(&mut compiler, &with, 48);
         assert_ne!(a.structure, b.structure);
         let id = compiler.node_id("strip/vox/afv").expect("afv node");
-        assert_eq!(b.nodes[&id].values, vec![0.1]);
-        let gains = |c: &Compiled| c.plan.steps.iter().filter(|s| s.kind() == "gain").count();
-        assert_eq!(gains(&b), gains(&a) + 1);
+        assert_eq!(b.nodes[&id].values, vec![0.25]);
+        let advances = |c: &Compiled| {
+            c.plan
+                .steps
+                .iter()
+                .filter(|s| matches!(s, Step::Advance { .. }))
+                .count()
+        };
+        assert_eq!(advances(&b), 1);
+        // The node is moved on after every step that reads it.
+        let last_reader = b
+            .plan
+            .steps
+            .iter()
+            .rposition(|s| matches!(s, Step::CurveGain { .. } | Step::SendCurve { .. }))
+            .unwrap();
+        let advance = b
+            .plan
+            .steps
+            .iter()
+            .position(|s| matches!(s, Step::Advance { .. }))
+            .unwrap();
+        assert!(advance > last_reader);
         // Off again: the node goes.
         with.strips[0].afv.as_mut().unwrap().enabled = false;
         let c = compile(&mut compiler, &with, 48);
-        assert_eq!(gains(&c), gains(&a));
+        assert_eq!(advances(&c), 0);
+        assert_eq!(c.structure, a.structure);
+    }
+
+    #[test]
+    fn afv_per_send_follow_and_ignore() {
+        let mut m = afv_mix();
+        // Unset: the post-fader send, the output and the meter follow; the
+        // pre-fader send and AFL do not.
+        let (pre, post, out, meter, afl) = afv_heard(&m, 0.0);
+        assert_eq!((pre, post, out, meter), (0.5, 0.0, 0.0, 0.0));
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        assert!(
+            (afl - 0.5 * h).abs() < 1e-6,
+            "AFL hears a closed mic: {afl}"
+        );
+        let (pre, post, out, meter, _) = afv_heard(&m, 1.0);
+        assert_eq!((pre, post, out, meter), (0.5, 0.5, 0.5, 0.5));
+        // Half-way: sin(π/4).
+        let (pre, post, out, _, afl) = afv_heard(&m, 0.5);
+        assert_eq!(pre, 0.5);
+        assert!((post - 0.5 * h).abs() < 1e-6);
+        assert!((out - 0.5 * h).abs() < 1e-6);
+        assert!((afl - 0.5 * h).abs() < 1e-6);
+        // `ignore` on the post-fader send, `follow` on the pre-fader one.
+        m.sends[0].afv = Some(SendAfv::Follow);
+        m.sends[1].afv = Some(SendAfv::Ignore);
+        let (pre, post, out, meter, _) = afv_heard(&m, 0.0);
+        assert_eq!((pre, post, out, meter), (0.0, 0.5, 0.0, 0.0));
+        let (pre, post, _, _, _) = afv_heard(&m, 0.5);
+        assert!((pre - 0.5 * h).abs() < 1e-6);
+        assert_eq!(post, 0.5);
+        // `follow` on a post-fader send is the unset rule; `ignore` on a
+        // pre-fader one too.
+        m.sends[0].afv = Some(SendAfv::Ignore);
+        m.sends[1].afv = Some(SendAfv::Follow);
+        assert_eq!(afv_heard(&m, 0.0).0, 0.5);
+        assert_eq!(afv_heard(&m, 0.0).1, 0.0);
+        // A change of the send's rule rewires the send (a fade, no click).
+        let mut compiler = Compiler::default();
+        let x = compile(&mut compiler, &m, 48);
+        m.sends[1].afv = Some(SendAfv::Ignore);
+        let y = compile(&mut compiler, &m, 48);
+        assert_ne!(x.structure, y.structure);
+        // Without AFV on the strip the field does nothing.
+        m.strips[0].afv = None;
+        m.sends[0].afv = Some(SendAfv::Follow);
+        let (pre, post, out, meter, _) = afv_heard(&m, 0.0);
+        assert_eq!((pre, post, out, meter), (0.5, 0.5, 0.5, 0.5));
+    }
+
+    #[test]
+    fn afv_after_a_node_past_the_fader() {
+        // The fader, then a flat EQ.
+        let mut m = afv_mix();
+        let flat = ProcKind::Eq { bands: Vec::new() };
+        m.strips[0].chain = vec![
+            Proc {
+                id: "fader".into(),
+                bypass: false,
+                branch: None,
+                kind: ProcKind::Fader {},
+            },
+            Proc {
+                id: "eq-1".into(),
+                bypass: false,
+                branch: None,
+                kind: flat,
+            },
+        ];
+        m.sends[0].tap = Tap::After("eq-1".into());
+        let (pre, post, ..) = afv_heard(&m, 0.0);
+        // A tap after a node past the fader follows like post-fader.
+        assert_eq!((pre, post), (0.0, 0.0));
+        m.sends[0].afv = Some(SendAfv::Ignore);
+        assert_eq!(afv_heard(&m, 0.0).0, 0.5);
     }
 
     #[derive(Default)]

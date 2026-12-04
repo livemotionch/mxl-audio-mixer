@@ -362,6 +362,17 @@ pub struct Afv {
 /// Longest AFV fade.
 pub const MAX_AFV_FADE_MS: f64 = 10_000.0;
 
+/// Longest AFV transition time of a mix (`Mix::afv_transition_ms`, D339).
+pub const MAX_AFV_TRANSITION_MS: u32 = 10_000;
+
+impl Afv {
+    /// The position (D340: 0 closed at −∞, 1 open, gain sin(p·π/2)) the strip
+    /// rests at when closed: asin(10^(depth/20)) / (π/2).
+    pub fn closed_position(&self) -> f32 {
+        crate::engine::plan::position_of_gain(self.depth_db.gain()) as f32
+    }
+}
+
 fn yes() -> bool {
     true
 }
@@ -664,6 +675,20 @@ pub struct Send {
     /// sources and buses. Left out of the JSON while unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pan: Option<SendPan>,
+    /// Audio-follows-video on this send (Livemotion fork, D341): `follow` gets
+    /// the strip's AFV gain wherever it taps, `ignore` never; unset, a tap
+    /// after the fader follows and one before does not. Only on sends from
+    /// strips. Left out of the JSON while unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub afv: Option<SendAfv>,
+}
+
+/// What a send does with its strip's audio-follows-video gain (D341).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SendAfv {
+    Follow,
+    Ignore,
 }
 
 /// A send's surround position (B6), as the surround panner node's (D5): 0°
@@ -992,6 +1017,13 @@ pub struct Mix {
     /// Cart pages (D333); left out while none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carts: Vec<super::player::CartPage>,
+    /// Audio-follows-video transition time (Livemotion fork, D339): the time
+    /// for the whole way 0 dB ↔ −∞, the same both ways, 0–10 000 ms; the
+    /// strips' `fade_in_ms`/`fade_out_ms` are then ignored. `null`: unset (the
+    /// per-strip times). Always in the JSON, `null` too: a client tells by
+    /// the key that the mixer has it.
+    #[serde(default)]
+    pub afv_transition_ms: Option<u32>,
 }
 
 /// What a signal id names.
@@ -1449,6 +1481,19 @@ impl Mix {
             if let Some(pan) = &send.pan {
                 pan.validate()
                     .map_err(|e| format!("send {} → {}: {e}", send.from, send.to))?;
+            }
+            if send.afv.is_some() && self.kind(&send.from) != Some(Kind::Strip) {
+                return Err(format!(
+                    "send {} → {}: afv is only for sends from strips (a bus has no audio-follows-video)",
+                    send.from, send.to
+                ));
+            }
+        }
+        if let Some(t) = self.afv_transition_ms {
+            if t > MAX_AFV_TRANSITION_MS {
+                return Err(format!(
+                    "afv_transition_ms must be 0 to {MAX_AFV_TRANSITION_MS}, not {t}"
+                ));
             }
         }
         for (id, chain) in self.chains() {
@@ -2353,6 +2398,7 @@ pub(crate) mod tests {
             phase: false,
             block_delay: false,
             pan: None,
+            afv: None,
         }
     }
 
@@ -2871,6 +2917,62 @@ pub(crate) mod tests {
         assert_eq!(mix.buses[2].bus_type(), BusType::Main);
         let bad = serde_json::json!({"id": "b", "name": "B", "format": "mono", "fader_db": 0.0, "mute": false, "type": "sum"});
         assert!(serde_json::from_value::<Bus>(bad).is_err());
+    }
+
+    /// The fork's AFV fields (D339, D341): the transition time always in the
+    /// mix document (`null` too), a send's `afv` only while set; checked;
+    /// saved and loaded (mix.json, the history, the export) unchanged.
+    #[test]
+    fn afv_transition_and_send_afv_in_json_and_shows() {
+        let mut m = Mix::default();
+        m.strips.push(strip("vox", Format::Mono));
+        m.buses.push(bus("main", Format::Stereo));
+        m.sends.push(send("vox", "main"));
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["afv_transition_ms"], serde_json::Value::Null);
+        assert!(v.as_object().unwrap().contains_key("afv_transition_ms"));
+        assert!(v["sends"][0].get("afv").is_none());
+        // A show without the fields loads with them unset.
+        let mut old = v.clone();
+        old.as_object_mut().unwrap().remove("afv_transition_ms");
+        let back: Mix = serde_json::from_value(old).unwrap();
+        assert_eq!(back, m);
+        // Set: through JSON and the saved form unchanged.
+        m.afv_transition_ms = Some(250);
+        m.sends[0].afv = Some(SendAfv::Ignore);
+        let v = serde_json::to_value(&m).unwrap();
+        assert_eq!(v["afv_transition_ms"], 250);
+        assert_eq!(v["sends"][0]["afv"], "ignore");
+        let mut saved = super::super::rollback::for_saving(&m);
+        assert_eq!(saved["afv_transition_ms"], 250);
+        super::super::rollback::restore(&mut saved);
+        let (loaded, dropped) = super::super::tolerant::mix(saved).unwrap();
+        assert!(dropped.is_empty(), "{dropped:?}");
+        assert_eq!(loaded, m);
+        let follow: Send =
+            serde_json::from_value(serde_json::json!({"from": "vox", "to": "main", "tap": "pre-fader", "gain_db": 0.0, "mute": false, "phase": false, "afv": "follow"})).unwrap();
+        assert_eq!(follow.afv, Some(SendAfv::Follow));
+        assert!(serde_json::from_value::<Send>(serde_json::json!({"from": "vox", "to": "main", "tap": "pre-fader", "gain_db": 0.0, "mute": false, "phase": false, "afv": "always"})).is_err());
+        // Unset, the saved form is as before (no key).
+        m.afv_transition_ms = None;
+        assert!(super::super::rollback::for_saving(&m)
+            .get("afv_transition_ms")
+            .is_none());
+        // Checks: the range, and only on sends from strips.
+        assert_eq!(m.validate(1, 48), Ok(()));
+        m.afv_transition_ms = Some(10_000);
+        assert_eq!(m.validate(1, 48), Ok(()));
+        m.afv_transition_ms = Some(10_001);
+        assert!(m.validate(1, 48).unwrap_err().contains("afv_transition_ms"));
+        m.afv_transition_ms = Some(0);
+        m.buses.push(bus("aux", Format::Stereo));
+        let mut from_bus = send("main", "aux");
+        from_bus.afv = Some(SendAfv::Follow);
+        m.sends.push(from_bus);
+        assert!(m
+            .validate(1, 48)
+            .unwrap_err()
+            .contains("only for sends from strips"));
     }
 
     /// A 1.4.x show's mix loads; written back it has no 1.5 fields (no `pan`,

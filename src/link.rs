@@ -561,6 +561,7 @@ fn ensure_send(mix: &mut Mix, from: &str, to: &str, tap: Tap) {
         phase: false,
         block_delay: false,
         pan: None,
+        afv: None,
     });
 }
 
@@ -591,6 +592,7 @@ fn set_send(mix: &mut Mix, from: &str, to: &str, db: Db, mute: bool) -> Result<(
         phase: false,
         block_delay: false,
         pan: None,
+        afv: None,
     });
     Ok(())
 }

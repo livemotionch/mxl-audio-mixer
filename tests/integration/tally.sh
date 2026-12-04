@@ -2,7 +2,8 @@
 # Tally and audio-follows-video (§10.3) through MXL: TSL UMD 5.0 over UDP and TCP
 # (tsl_send.py, UTF-16 labels), TSL_SCREEN, an AFV strip closed without tally,
 # opened when its index is on air (sample-exact), closed on preview only, its fade,
-# the tally API and metric. Then IS-07 (the Livemotion fork): input 1's tally
+# the tally API and metric; per-send AFV (follow/ignore) and the mixer's
+# transition time (equal-power fades). Then IS-07 (the Livemotion fork): input 1's tally
 # receivers activated over IS-05 against is07-fake-source (is07-kit, $IS07_FAKE_SOURCE
 # and $IS07_PROBE or on the PATH) take precedence over TSL, open the strip on
 # Program, hold it while the link is lost, and hand back to TSL when deactivated.
@@ -49,6 +50,68 @@ sleep 0.2
 probe 1 1:1:0 2:1:0
 pass "TCP (DLE/STX): index 3 on preview only: vox closed"
 
+# Per-send AFV (Livemotion fork, D341), vox closed: a post-pan send set to
+# `ignore` stays open, a pre-fader send set to `follow` closes with the strip.
+api POST /api/v1/buses '{"id": "rec", "name": "Rec", "format": "stereo"}' >/dev/null
+api POST /api/v1/buses '{"id": "n1", "name": "N-1", "format": "mono"}' >/dev/null
+api PUT /api/v1/sends/vox/rec '{"tap": "post-pan", "afv": "ignore"}' >/dev/null
+api PUT /api/v1/sends/vox/n1 '{"tap": "pre-fader", "afv": "follow"}' >/dev/null
+api PUT /api/v1/outputs/rec >/dev/null
+api PUT /api/v1/outputs/n1 >/dev/null
+[[ "$(json "$WEB/api/v1/mix" "[s.get('afv') for s in d['sends'] if s['from'] == 'vox']")" == "[None, 'ignore', 'follow']" ]] ||
+    fail "sends' afv: $(json "$WEB/api/v1/mix" "d['sends']")"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"afv": "follow"}' "$WEB/api/v1/sends/main/rec")
+[[ "$code" == 400 ]] || fail "afv on a bus's send: HTTP $code"
+MAIN_FLOW=$OUT_FLOW
+REC_FLOW=$(json "$WEB/api/v1/outputs/rec" "d['mxl_flow_id']")
+N1_FLOW=$(json "$WEB/api/v1/outputs/n1" "d['mxl_flow_id']")
+sleep 0.3
+OUT_FLOW=$REC_FLOW probe 1 1:1:1 2:1:0
+OUT_FLOW=$N1_FLOW probe 1 1:1:0
+OUT_FLOW=$MAIN_FLOW probe 1 1:1:0 2:1:0
+pass "vox closed: its send set to ignore (post-pan) open, to follow (pre-fader) closed, the default (post-pan) closed"
+python3 "$SEND" udp 127.0.0.1 "$UDP" 2 3 1 0 "Kamera 3"
+wait_until 3 "vox on air" test "$(tally "d['strips']['vox']['afv_open']")" == True
+sleep 0.2
+OUT_FLOW=$N1_FLOW probe 1 1:1:1
+OUT_FLOW=$MAIN_FLOW
+pass "vox on air: the pre-fader send set to follow opens"
+
+# The mixer's transition time (D339): in the mix document always (null while
+# unset), checked, a speed for the whole way; the strip's own times are ignored.
+[[ "$(json "$WEB/api/v1/mix" "'afv_transition_ms' in d and d['afv_transition_ms'] is None")" == True ]] ||
+    fail "afv_transition_ms not in the mix"
+[[ "$(api GET /api/v1/afv)" == '{"transition_ms":null}' ]] || fail "GET /afv: $(api GET /api/v1/afv)"
+for body in '{"transition_ms": 10001}' '{"transition_ms": -5}' '{}' '{"transition_ms": 100, "x": 1}'; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d "$body" "$WEB/api/v1/afv")
+    [[ "$code" == 400 ]] || fail "PUT /afv $body: HTTP $code"
+done
+put_afv() { # <body>: prints the mix revision after it
+    curl -fsS -D - -o /dev/null -X PUT -H 'content-type: application/json' -d "$1" "$WEB/api/v1/afv" |
+        tr -d '\r' | sed -n 's/^x-mix-revision: //Ip'
+}
+swaps=$(curl -fsS "$WEB/metrics" | sed -n 's/^mxl_audio_mixer_plan_swaps_total \(.*\)/\1/p')
+rev0=$(put_afv '{"transition_ms": null}')
+rev1=$(put_afv '{"transition_ms": 1000}')
+((rev1 > rev0)) || fail "PUT /afv: revision $rev0 → $rev1"
+[[ "$(json "$WEB/api/v1/mix" "d['afv_transition_ms']")" == 1000 ]] || fail "transition not in the mix"
+[[ "$(api GET /api/v1/afv)" == '{"transition_ms":1000}' ]] || fail "GET /afv: $(api GET /api/v1/afv)"
+swaps_after=$(curl -fsS "$WEB/metrics" | sed -n 's/^mxl_audio_mixer_plan_swaps_total \(.*\)/\1/p')
+[[ "$swaps" == "$swaps_after" ]] || fail "PUT /afv swapped the plan ($swaps → $swaps_after)"
+# Off air with fade_out_ms 0 but a 1 s transition: still part-way open after 0.4 s.
+python3 "$SEND" udp 127.0.0.1 "$UDP" 2 3 0 0 "Kamera 3"
+sleep 0.4
+json "$WEB/api/v1/meters" "d['vox']['peak_dbfs'][0]" >/dev/null # the peak since now
+sleep 0.1
+mid=$(json "$WEB/api/v1/meters" "d['vox']['peak_dbfs'][0]")
+sleep 1.0
+probe 1 1:1:0 2:1:0
+python3 -c "exit(0 if -30 < $mid < -20.5 else 1)" || fail "fade out at the transition time: $mid dBFS after 0.5 s"
+pass "transition time 1 s (strip's fade_out_ms 0 ignored): $mid dBFS after 0.5 s (equal power: −23 dB), closed after 1.5 s"
+api PUT /api/v1/afv '{"transition_ms": null}' >/dev/null
+[[ "$(api GET /api/v1/afv)" == '{"transition_ms":null}' ]] || fail "unset"
+pass "transition time unset again"
+
 # A 1 s fade in: part-way after 0.4 s, full after 1.2 s.
 api PATCH /api/v1/strips/vox '{"afv": {"enabled": true, "depth_db": "-inf", "fade_in_ms": 1000, "fade_out_ms": 0}}' >/dev/null
 python3 "$SEND" udp 127.0.0.1 "$UDP" 2 3 1 0 "Kamera 3"
@@ -56,8 +119,8 @@ sleep 0.4
 mid=$(json "$WEB/api/v1/meters" "d['vox']['peak_dbfs'][0]")
 sleep 0.8
 full=$(json "$WEB/api/v1/meters" "d['vox']['peak_dbfs'][0]")
-python3 -c "exit(0 if -40 < $mid < -21 and abs($full + 20) < 0.1 else 1)" || fail "fade in: $mid dBFS after 0.4 s, $full after 1.2 s"
-pass "AFV fade in over 1 s: $mid dBFS after 0.4 s, $full dBFS after 1.2 s"
+python3 -c "exit(0 if -27 < $mid < -21 and abs($full + 20) < 0.1 else 1)" || fail "fade in: $mid dBFS after 0.4 s, $full after 1.2 s"
+pass "AFV fade in over 1 s (equal power, −24.6 dBFS at 0.4 s): $mid dBFS after 0.4 s, $full dBFS after 1.2 s"
 
 # Off: AFV no longer touches the strip.
 api PATCH /api/v1/strips/vox '{"afv": null}' >/dev/null

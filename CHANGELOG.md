@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.7.3-lm.3 (Livemotion fork, 2026-12-04)
+
+- Audio-follows-video (lm-mxl-stack `docs/audio-follows-video.md` §4, §5):
+  - **Equal-power fades**, no setting: a strip's AFV gain is sin(p·π/2) of a position p (0 closed at −∞, 1 open) that moves in a straight line; a fade out from open follows cos. A tally change, a new depth or a new transition time during a fade goes on from where it is. Upstream shows load and sound the same except this curve (a straight line in gain before).
+  - **Transition time per mixer**: `afv_transition_ms` in the mix (show, export, history), 0–10 000 ms or `null`. Set, it is the time for the whole way 0 dB ↔ −∞ (a speed: closing only to −15 dB, opening takes 89 % of it) and the strips' `fade_in_ms`/`fade_out_ms` are ignored; unset, they apply as before. `GET`/`PUT /api/v1/afv` `{"transition_ms": n | null}` (400 outside the range); live, no plan swap, a new mix revision. The mix document (`GET /api/v1/mix`, the events socket) always has the key, `null` while unset.
+  - **AFV per send**: `afv: "follow" | "ignore"` on a send from a strip (`PUT /api/v1/sends/<from>/<to>`, `null` clears; refused on a bus's send). `follow` gets the AFV gain wherever it taps (also pre-fader), `ignore` never (also post-fader); unset as before (after the fader follows). In the send's JSON only while set.
+  - Monitoring never gets the AFV gain: AFL and a control-room monitor of an AFV strip now hear it without AFV (before: with it), as PFL did. The strip's meter, its outputs and direct outs after the fader keep it. Nodes after the fader in an AFV strip's chain now run before the AFV gain (it is applied where the signal is taken, D342).
+- `tests/integration/tally.sh`: a post-pan send set to `ignore` stays open and a pre-fader send set to `follow` closes, through MXL; the transition time's API and speed; the fade in's equal-power level.
+
 ## 1.7.3-lm.2 (Livemotion fork, 2026-12-04)
 
 - Audio players (lm-mxl-stack `docs/audio-player.md` §4, D333–D338). Up to 16 players `pl-1` … `pl-16` (a new show has 4; an older show loads unchanged, with none) are sources of the mix: a strip channel reads one with `{"player": "pl-1", "channel": 1}` (1 = L, 2 = R; a mono clip plays on both). A player strip has no tally and AFV does not act on it. The web console shows such a channel as "Player 1 L" and offers the players in the strip's input list.

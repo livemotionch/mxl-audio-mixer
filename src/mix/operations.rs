@@ -70,6 +70,7 @@ fn send(from: &str, to: &str, tap: Tap) -> Send {
         phase: false,
         block_delay: false,
         pan: None,
+        afv: None,
     }
 }
 

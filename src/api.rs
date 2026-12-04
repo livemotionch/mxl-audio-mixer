@@ -84,6 +84,7 @@ pub fn routes() -> Router<App> {
             get(analysis).put(put_analysis).delete(delete_analysis),
         )
         .route("/api/v1/tally", get(tally))
+        .route("/api/v1/afv", get(afv).put(put_afv))
         .route("/api/v1/taps", get(taps))
         .route("/api/v1/downmix-matrix", get(downmix_matrix))
 }
@@ -117,6 +118,51 @@ async fn tally(State(app): State<App>) -> Json<Value> {
     v["map"] = json!(c.tsl_map);
     v["lamps"] = json!(control.tally.lamps());
     Json(v)
+}
+
+/// The mix's audio-follows-video settings (Livemotion fork, D339):
+/// `{"transition_ms": n | null}`.
+async fn afv(State(app): State<App>) -> Json<Value> {
+    Json(json!({"transition_ms": app.control().mix.afv_transition_ms}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AfvBody {
+    /// 0–10 000 ms for the whole way 0 dB ↔ −∞; `null`: unset (the strips'
+    /// own fade times). Required.
+    #[serde(deserialize_with = "present")]
+    transition_ms: Option<Option<u32>>,
+}
+
+/// The transition time of a `PUT /api/v1/afv` body: 0–10 000 or `null`.
+fn afv_body(bytes: &[u8]) -> ApiResult<Option<u32>> {
+    let b: AfvBody = body(bytes)?;
+    let t = b
+        .transition_ms
+        .ok_or_else(|| bad("transition_ms is required"))?;
+    if t.is_some_and(|t| t > crate::mix::model::MAX_AFV_TRANSITION_MS) {
+        return Err(bad(format!(
+            "transition_ms must be 0 to {} or null",
+            crate::mix::model::MAX_AFV_TRANSITION_MS
+        )));
+    }
+    Ok(t)
+}
+
+/// Set the transition time (`null` unsets it): a live change (no plan swap),
+/// a fade in progress goes on from where it is at the new speed (D340).
+async fn put_afv(State(app): State<App>, bytes: axum::body::Bytes) -> Response {
+    let run = async {
+        let t = afv_body(&bytes)?;
+        apply(&app, 0, |m| {
+            m.afv_transition_ms = t;
+            Ok(())
+        })
+        .await?;
+        Ok::<_, Box<Response>>(afv(State(app)).await.into_response())
+    };
+    run.await.unwrap_or_else(|r| *r)
 }
 
 /// The analyser's signal and tap, and its last values (spectrum, correlation,
@@ -887,6 +933,10 @@ struct SendBody {
     /// The send's own surround panner (B6); `null` removes it.
     #[serde(default, deserialize_with = "present")]
     pan: Option<Option<crate::mix::model::SendPan>>,
+    /// Audio-follows-video on this send (D341): `"follow"`, `"ignore"`;
+    /// `null` clears it (the tap decides).
+    #[serde(default, deserialize_with = "present")]
+    afv: Option<Option<crate::mix::model::SendAfv>>,
     ramp_ms: Option<f64>,
 }
 
@@ -923,6 +973,7 @@ async fn put_send(
                     phase: false,
                     block_delay: false,
                     pan: None,
+                    afv: None,
                 });
             }
             let s = m
@@ -947,6 +998,9 @@ async fn put_send(
             }
             if let Some(v) = b.pan {
                 s.pan = v;
+            }
+            if let Some(v) = b.afv {
+                s.afv = v;
             }
             if s.pan.is_some() && s.block_delay {
                 return Err(bad(format!(
@@ -1330,5 +1384,44 @@ async fn clear_hold(State(app): State<App>, Path(signal): Path<String>) -> Respo
         StatusCode::NO_CONTENT.into_response()
     } else {
         *not_found(format!("signal {signal} has no meter"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn afv_body_is_checked() {
+        assert_eq!(afv_body(br#"{"transition_ms": 200}"#).ok(), Some(Some(200)));
+        assert_eq!(afv_body(br#"{"transition_ms": 0}"#).ok(), Some(Some(0)));
+        assert_eq!(
+            afv_body(br#"{"transition_ms": 10000}"#).ok(),
+            Some(Some(10_000))
+        );
+        assert_eq!(afv_body(br#"{"transition_ms": null}"#).ok(), Some(None));
+        for bad_body in [
+            &br#"{"transition_ms": 10001}"#[..],
+            br#"{"transition_ms": -1}"#,
+            br#"{"transition_ms": 200.5}"#,
+            br#"{"transition_ms": "200"}"#,
+            br#"{}"#,
+            br#"{"transition_ms": 200, "curve": "linear"}"#,
+            b"not json",
+        ] {
+            let e = afv_body(bad_body).expect_err(std::str::from_utf8(bad_body).unwrap());
+            assert_eq!(e.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[test]
+    fn a_send_body_sets_and_clears_afv() {
+        let b: SendBody = serde_json::from_str(r#"{"afv": "follow"}"#).unwrap();
+        assert_eq!(b.afv, Some(Some(crate::mix::model::SendAfv::Follow)));
+        let b: SendBody = serde_json::from_str(r#"{"afv": null}"#).unwrap();
+        assert_eq!(b.afv, Some(None));
+        let b: SendBody = serde_json::from_str(r#"{"gain_db": -3}"#).unwrap();
+        assert_eq!(b.afv, None);
+        assert!(serde_json::from_str::<SendBody>(r#"{"afv": "sometimes"}"#).is_err());
     }
 }

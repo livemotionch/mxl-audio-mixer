@@ -102,6 +102,9 @@ pub struct Control {
     pub output_latency: HashMap<String, usize>,
     /// Counts changes of the mix; clients reload it when it moves.
     pub revision: u64,
+    /// The AFV targets before the staged change (`Control::swap` moves the
+    /// strips whose target changed, D340).
+    afv_before: HashMap<String, f32>,
     structure: Option<u64>,
     pending: Option<Mix>,
     /// When a logic change faded nodes out, swap the plan at this time.
@@ -202,6 +205,7 @@ impl Control {
             latency: HashMap::new(),
             output_latency: HashMap::new(),
             revision: 0,
+            afv_before: HashMap::new(),
             structure: None,
             pending: None,
             logic_swap_at: None,
@@ -792,14 +796,14 @@ impl Control {
         crate::tally_is07::strip_tally(s, &self.is07, &self.tally)
     }
 
-    /// The AFV gain of every strip with AFV on: 1 while its tally is on air
-    /// (Program), its depth otherwise (also without a tally or before any). A
-    /// lost IS-07 link holds the last state (D58).
+    /// The AFV target position (D340) of every strip with AFV on: 1 while its
+    /// tally is on air (Program), its depth's position otherwise (also without
+    /// a tally or before any). A lost IS-07 link holds the last state (D58).
     fn afv_targets(&self, mix: &Mix) -> HashMap<String, f32> {
         mix.strips
             .iter()
             .filter_map(|s| {
-                let g = crate::tally_is07::afv_gain(s, self.strip_tally(s))?;
+                let g = crate::tally_is07::afv_position(s, self.strip_tally(s))?;
                 Some((s.id.clone(), g))
             })
             .collect()
@@ -827,30 +831,72 @@ impl Control {
     }
 
     fn apply_afv(&mut self) {
-        for (id, g) in self.afv_targets(&self.mix) {
-            if self.compiler.afv.get(&id) == Some(&g) {
+        for (id, p) in self.afv_targets(&self.mix) {
+            if self.compiler.afv.get(&id) == Some(&p) {
                 continue;
             }
-            self.compiler.afv.insert(id.clone(), g);
-            let Some(a) = self.mix.strip(&id).and_then(|s| s.afv) else {
-                continue;
-            };
-            let Some(node) = self.compiler.node_id(&format!("strip/{id}/afv")) else {
-                continue;
-            };
-            let Some(l) = self.layout.get_mut(&node) else {
-                continue;
-            };
-            let ms = if g >= 1.0 {
-                a.fade_in_ms
-            } else {
-                a.fade_out_ms
-            };
-            let values = vec![g; l.values.len()];
-            self.engine.param(node, &values, (ms * 48.0).round() as u32);
-            l.values = values;
-            tracing::info!(strip = %id, open = g >= 1.0, "afv");
+            self.compiler.afv.insert(id.clone(), p);
+            self.afv_move(&id, p);
+            tracing::info!(strip = %id, open = p >= 1.0, "afv");
         }
+    }
+
+    /// Move strip `id`'s AFV position node to `p` from where it is (D340): at
+    /// the mix's transition speed (`afv_transition_ms` for the whole way), or
+    /// without one over the strip's `fade_in_ms` (opening) or `fade_out_ms`.
+    fn afv_move(&mut self, id: &str, p: f32) {
+        let Some(a) = self.mix.strip(id).and_then(|s| s.afv) else {
+            return;
+        };
+        let Some(node) = self.compiler.node_id(&format!("strip/{id}/afv")) else {
+            return;
+        };
+        let Some(l) = self.layout.get_mut(&node) else {
+            return;
+        };
+        match self.mix.afv_transition_ms {
+            Some(t) => self.engine.position(node, p, t * 48, true),
+            None => {
+                let ms = if p >= 1.0 {
+                    a.fade_in_ms
+                } else {
+                    a.fade_out_ms
+                };
+                self.engine
+                    .position(node, p, (ms * 48.0).round() as u32, false);
+            }
+        }
+        l.values = vec![p];
+    }
+
+    /// After a change of the mix: the AFV strips whose target moved (a depth
+    /// change) go there from where they are; with a new transition time every
+    /// fade goes on at the new speed (D340). `before`: the targets before.
+    fn afv_sync(&mut self, before: &HashMap<String, f32>, transition_changed: bool) {
+        let moved: Vec<(String, f32)> = self
+            .compiler
+            .afv
+            .iter()
+            .filter(|(id, p)| match before.get(*id) {
+                Some(b) => transition_changed || b != *p,
+                // AFV just turned on: its new node ramps in with the plan.
+                None => false,
+            })
+            .map(|(id, p)| (id.clone(), *p))
+            .collect();
+        for (id, p) in moved {
+            self.afv_move(&id, p);
+        }
+    }
+
+    /// The node ids of the AFV position nodes (set by [`Control::afv_move`],
+    /// not by a change's ramp).
+    fn afv_nodes(&self) -> std::collections::HashSet<NodeId> {
+        self.compiler
+            .afv
+            .keys()
+            .filter_map(|id| self.compiler.node_id(&format!("strip/{id}/afv")))
+            .collect()
     }
 
     /// Per strip with a tally (IS-07 or a TSL index): its tally index, on air,
@@ -1316,7 +1362,8 @@ impl Control {
             ));
         }
         self.check_logic(&next)?;
-        self.compiler.afv = self.afv_targets(&next);
+        let targets = self.afv_targets(&next);
+        let afv_before = std::mem::replace(&mut self.compiler.afv, targets);
         self.compiler.auto = self.auto.compile_gains(&next);
         self.compiler.vad_slots = self.auto.assign(&next);
         self.compiler
@@ -1376,7 +1423,11 @@ impl Control {
                 .map(|s| (&s.signal, s.format, s.commit)));
         let same_loudness = LoudnessMeters::wanted(&next) == self.loudness.measured();
         if self.structure == Some(compiled.structure) && same_outputs && same_loudness {
+            let afv_nodes = self.afv_nodes();
             for (id, n) in &compiled.nodes {
+                if afv_nodes.contains(id) {
+                    continue;
+                }
                 if self.layout.get(id).map(|o| &o.values) != Some(&n.values) {
                     self.engine.param(*id, &n.values, ramp);
                 }
@@ -1394,7 +1445,9 @@ impl Control {
             self.layout = compiled.nodes;
             self.procs = compiled.procs;
             let renamed = self.specs(&next) != self.specs(&self.mix);
+            let transition_changed = next.afv_transition_ms != self.mix.afv_transition_ms;
             self.mix = next;
+            self.afv_sync(&afv_before, transition_changed);
             if renamed {
                 let specs = self.specs(&self.mix);
                 self.outputs.sync(&mut self.engine, &self.node, &specs);
@@ -1416,6 +1469,7 @@ impl Control {
             }
         }
         self.pending = Some(next);
+        self.afv_before = afv_before;
         Ok(Staged::Swap { wait })
     }
 
@@ -1476,8 +1530,11 @@ impl Control {
         self.latency = compiled.latency;
         self.output_latency = compiled.output_latency;
         self.structure = Some(compiled.structure);
+        let transition_changed = next.afv_transition_ms != self.mix.afv_transition_ms;
         self.mix = next;
         self.players.sync(&self.mix, &mut self.engine);
+        let before = std::mem::take(&mut self.afv_before);
+        self.afv_sync(&before, transition_changed);
         self.save()?;
         Ok(errors)
     }

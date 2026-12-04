@@ -41,6 +41,26 @@ pub struct Node {
     target: [f32; MAX_NODE_VALUES],
     step: [f32; MAX_NODE_VALUES],
     left: u32,
+    /// An equal-power position node (audio-follows-video, D340): its value 0 is
+    /// a position p in [0, 1] that ramps linearly; the gain it gives is
+    /// [`equal_power`]`(p)`. A plan swap carries its whole state (a fade in
+    /// progress goes on at its speed).
+    pub curve: bool,
+}
+
+/// The equal-power gain of position `p` (0 closed at −∞, 1 open): sin(p·π/2).
+#[inline]
+pub fn equal_power(p: f32) -> f32 {
+    (p.clamp(0.0, 1.0) * std::f32::consts::FRAC_PI_2).sin()
+}
+
+/// The position of gain `g` (the inverse of [`equal_power`]): asin(g)/(π/2).
+pub fn position_of_gain(g: f64) -> f64 {
+    if g <= 0.0 {
+        0.0
+    } else {
+        g.min(1.0).asin() / std::f64::consts::FRAC_PI_2
+    }
 }
 
 impl Node {
@@ -53,9 +73,20 @@ impl Node {
             target: [0.0; MAX_NODE_VALUES],
             step: [0.0; MAX_NODE_VALUES],
             left: 0,
+            curve: false,
         };
         node.set(values, ramp);
         node
+    }
+
+    /// Ramp to `values` at a speed: `full` samples for the whole way (a
+    /// distance of 1 in value 0), so the ramp takes its share of it.
+    pub fn set_speed(&mut self, values: &[f32], full: u32) {
+        let distance = values
+            .first()
+            .map_or(0.0, |v| (v - self.cur[0]).abs().min(1.0));
+        let ramp = (distance as f64 * full as f64).round() as u32;
+        self.set(values, ramp);
     }
 
     pub fn len(&self) -> usize {
@@ -138,6 +169,22 @@ pub enum Step {
         dst: Span,
         coefficients: Span,
     },
+    /// `dst[c]` ← `src[c]` × [`equal_power`] of position node `node`'s value 0
+    /// (audio-follows-video). Leaves the node as it is: [`Step::Advance`]
+    /// moves it on, once per block, after every step that reads it.
+    CurveGain { node: u32, src: Span, dst: Span },
+    /// [`Step::Send`] × [`equal_power`] of position node `curve`'s value 0 (a
+    /// send that follows its strip's AFV). Advances `node` only.
+    SendCurve {
+        node: u32,
+        curve: u32,
+        src: Span,
+        dst: Span,
+        coefficients: Span,
+    },
+    /// Move node `node`'s ramp on by one block (a position node, read by
+    /// [`Step::CurveGain`] and [`Step::SendCurve`]).
+    Advance { node: u32 },
     /// `src` to the meters (peak, true peak, energy, PPM, correlation of meter
     /// channels `slot …`), measured on the meter thread (`engine::meter`).
     Meter { src: Span, slot: u32 },
@@ -171,7 +218,9 @@ impl Step {
             Step::Gain { .. } => "gain",
             Step::Matrix { .. } => "pan",
             Step::Clear { .. } => "clear",
-            Step::Send { .. } => "send",
+            Step::Send { .. } | Step::SendCurve { .. } => "send",
+            Step::CurveGain { .. } => "gain",
+            Step::Advance { .. } => "advance",
             Step::Meter { .. } => "meter",
             Step::Output { .. } => "output",
             Step::Process { .. } => "process",
@@ -227,6 +276,9 @@ pub struct Plan {
     /// Unique per plan: the meter thread finds its meter bank by it.
     pub generation: u32,
     buffers: Vec<f32>,
+    /// One block of per-sample gains (position nodes' curves), so that the
+    /// executor never allocates.
+    scratch: Vec<f32>,
     indices: Vec<u32>,
     coefficients: Vec<f32>,
     pub steps: Vec<Step>,
@@ -267,6 +319,7 @@ impl PlanBuilder {
                 block,
                 generation: 0,
                 buffers: Vec::new(),
+                scratch: Vec::new(),
                 indices: Vec::new(),
                 coefficients: Vec::new(),
                 steps: Vec::new(),
@@ -352,6 +405,14 @@ impl PlanBuilder {
         (self.plan.nodes.len() - 1) as u32
     }
 
+    /// A position node (audio-follows-video, [`Node::curve`]) at `p`, starting
+    /// at 0 and ramping there over `ramp` samples unless a swap carries it.
+    pub fn curve_node(&mut self, id: NodeId, p: f32, ramp: u32) -> u32 {
+        let i = self.node(id, &[p], ramp);
+        self.plan.nodes[i as usize].curve = true;
+        i
+    }
+
     /// A round-trip probe between the meters at `send` and `ret` (C4); its index.
     pub fn probe(&mut self, send: u32, ret: u32) -> usize {
         self.probes.push((send, ret));
@@ -402,6 +463,7 @@ impl PlanBuilder {
                         bufs[dst as usize] = Set::from([input as u16]);
                     }
                     Step::Gain { src, dst, .. }
+                    | Step::CurveGain { src, dst, .. }
                     | Step::Matrix { src, dst, .. }
                     | Step::Process { src, dst, .. } => {
                         let set = union(&bufs, src);
@@ -414,7 +476,7 @@ impl PlanBuilder {
                             bufs[d].clear();
                         }
                     }
-                    Step::Send { src, dst, .. } => {
+                    Step::Send { src, dst, .. } | Step::SendCurve { src, dst, .. } => {
                         let set = union(&bufs, src);
                         for d in ids(dst) {
                             bufs[d].extend(set.iter().copied());
@@ -438,6 +500,7 @@ impl PlanBuilder {
                         outs[slot].extend(set);
                     }
                     Step::Meter { .. }
+                    | Step::Advance { .. }
                     | Step::Loudness { .. }
                     | Step::Analyse { .. }
                     | Step::Stream { .. }
@@ -457,6 +520,7 @@ impl PlanBuilder {
         static GENERATIONS: AtomicU32 = AtomicU32::new(1);
         self.plan.generation = GENERATIONS.fetch_add(1, Ordering::Relaxed);
         self.plan.buffers = vec![0.0; self.buffers as usize * self.plan.block];
+        self.plan.scratch = vec![0.0; self.plan.block];
         let mut bank = MeterBank::new(self.meters as usize);
         bank.probes = self
             .probes
@@ -545,6 +609,18 @@ impl Plan {
         }
     }
 
+    /// Apply a speed parameter message ([`Node::set_speed`]); `false` when this
+    /// plan has no such node.
+    pub fn set_param_speed(&mut self, id: NodeId, values: &[f32], full: u32) -> bool {
+        match self.node_index(id) {
+            Some(i) => {
+                self.nodes[i].set_speed(values, full);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Apply a processor parameter message; `false` when there is no such node.
     pub fn set_proc_param(&mut self, id: NodeId, index: usize, value: f32, ramp: u32) -> bool {
         match self.proc_lookup.binary_search_by_key(&id, |(i, _)| *i) {
@@ -579,10 +655,39 @@ impl Plan {
             if n.len != o.len {
                 continue;
             }
+            // A position node goes on as it was (its fade at its speed); the
+            // control side sends a new target after the swap if it has one.
+            if n.curve && o.curve {
+                n.cur = o.cur;
+                n.target = o.target;
+                n.step = o.step;
+                n.left = o.left;
+                continue;
+            }
             n.cur = o.cur;
             let target = n.target;
             n.set(&target[..n.len], ramp);
         }
+    }
+
+    /// The gain of position node `node` at every sample of the coming block,
+    /// times `with` (another node's value 0, or 1) into `out`; `false` when it
+    /// is 0 all through (nothing to add).
+    fn curve_gains(&self, node: u32, with: Option<u32>, out: &mut [f32]) -> bool {
+        let n = &self.nodes[node as usize];
+        let w = with.map(|i| &self.nodes[i as usize]);
+        let mut any = false;
+        if !n.ramping() && w.is_none_or(|w| !w.ramping()) {
+            let g = equal_power(n.target[0]) * w.map_or(1.0, |w| w.target[0]);
+            out.fill(g);
+            return g != 0.0;
+        }
+        for (k, o) in out.iter_mut().enumerate() {
+            let g = equal_power(n.at(0, k)) * w.map_or(1.0, |w| w.at(0, k));
+            any |= g != 0.0;
+            *o = g;
+        }
+        any
     }
 
     fn buf(&self, id: u32) -> std::ops::Range<usize> {
@@ -725,6 +830,53 @@ impl Plan {
                             }
                         }
                     }
+                    self.nodes[node as usize].finish_block(block);
+                }
+                Step::CurveGain { node, src, dst } => {
+                    let mut g = std::mem::take(&mut self.scratch);
+                    self.curve_gains(node, None, &mut g[..block]);
+                    for c in 0..dst.len.min(src.len) as usize {
+                        let (s, d) = (
+                            self.indices[src.start as usize + c],
+                            self.indices[dst.start as usize + c],
+                        );
+                        let (s, d) = self.pair(s, d);
+                        for k in 0..block {
+                            d[k] = s[k] * g[k];
+                        }
+                    }
+                    self.scratch = g;
+                }
+                Step::SendCurve {
+                    node,
+                    curve,
+                    src,
+                    dst,
+                    coefficients,
+                } => {
+                    let mut g = std::mem::take(&mut self.scratch);
+                    if self.curve_gains(curve, Some(node), &mut g[..block]) {
+                        let columns = src.len as usize;
+                        for d in 0..dst.len as usize {
+                            let out = self.indices[dst.start as usize + d];
+                            for s in 0..columns {
+                                let w = self.coefficients
+                                    [coefficients.start as usize + d * columns + s];
+                                if w == 0.0 {
+                                    continue;
+                                }
+                                let from = self.indices[src.start as usize + s];
+                                let (x, y) = self.pair(from, out);
+                                for k in 0..block {
+                                    y[k] += x[k] * w * g[k];
+                                }
+                            }
+                        }
+                    }
+                    self.scratch = g;
+                    self.nodes[node as usize].finish_block(block);
+                }
+                Step::Advance { node } => {
                     self.nodes[node as usize].finish_block(block);
                 }
                 Step::Meter { src, slot } => {
@@ -1144,5 +1296,189 @@ mod tests {
         let tiny = TestInputs(vec![vec![vec![f32::MIN_POSITIVE / 4.0; block]]]);
         plan.process(0, &tiny, &mut out);
         assert!(out.0[0][0].iter().all(|x| x.is_finite() && x.abs() < 1e-37));
+    }
+
+    fn db(g: f64) -> f64 {
+        20.0 * g.log10()
+    }
+
+    /// A position node moved on by `samples` (whole blocks of 48).
+    fn advance(n: &mut Node, samples: usize) {
+        for _ in 0..samples / 48 {
+            n.finish_block(48);
+        }
+    }
+
+    fn curve(p: f32) -> Node {
+        let mut n = Node::new(1, &[p], 0);
+        n.curve = true;
+        n
+    }
+
+    #[test]
+    fn equal_power_position_and_gain() {
+        assert_eq!(equal_power(0.0), 0.0);
+        assert!((equal_power(1.0) - 1.0).abs() < 1e-7);
+        assert!((equal_power(0.5) - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+        // Outside [0, 1] it holds at the ends.
+        assert_eq!(equal_power(-0.5), 0.0);
+        assert!((equal_power(1.5) - 1.0).abs() < 1e-7);
+        assert_eq!(position_of_gain(0.0), 0.0);
+        assert_eq!(position_of_gain(1.0), 1.0);
+        for d in [-60.0, -30.0, -15.0, -6.0, -3.0, -0.5] {
+            let g = 10f64.powf(d / 20.0);
+            let p = position_of_gain(g);
+            assert!((db(equal_power(p as f32) as f64) - d).abs() < 1e-3, "{d}");
+        }
+        // −15 dB is 11 % of the way open.
+        let p = position_of_gain(10f64.powf(-15.0 / 20.0));
+        assert!((p - 0.1138).abs() < 1e-3, "{p}");
+        // The table of the concept (200 ms transition): fade in at 20, 50,
+        // 100, 150, 180 ms; the fade out mirrors it.
+        for (t, want) in [
+            (0.1, -16.1),
+            (0.25, -8.3),
+            (0.5, -3.0),
+            (0.75, -0.7),
+            (0.9, -0.1),
+        ] {
+            // Fade in: p = t; fade out from open: p = 1 − t (cos over time).
+            let fade_in = db(equal_power(t as f32) as f64);
+            let fade_out = db(equal_power((1.0 - t) as f32) as f64);
+            let cos = db((t * std::f64::consts::FRAC_PI_2).cos());
+            assert!((fade_in - want).abs() < 0.1, "{t}: {fade_in}");
+            assert!((fade_out - cos).abs() < 1e-4, "{t}: {fade_out} {cos}");
+        }
+        // Equal power: a strip opening and one closing at the same speed
+        // add up to the same power all the way.
+        for k in 0..=10 {
+            let p = k as f32 / 10.0;
+            let sum = equal_power(p).powi(2) + equal_power(1.0 - p).powi(2);
+            assert!((sum - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn a_speed_ramp_takes_its_share_of_the_time() {
+        let full = 48_000; // T = 1 s
+                           // From closed at −∞ the whole way: T.
+        let mut n = curve(0.0);
+        n.set_speed(&[1.0], full);
+        assert_eq!(n.left, 48_000);
+        // From −15 dB: about 89 % of T.
+        let p = position_of_gain(10f64.powf(-15.0 / 20.0)) as f32;
+        let mut n = curve(p);
+        n.set_speed(&[1.0], full);
+        let share = n.left as f64 / full as f64;
+        assert!((share - 0.886).abs() < 0.002, "{share}");
+        // Closing to −15 dB from open: the same share.
+        let mut n = curve(1.0);
+        n.set_speed(&[p], full);
+        assert!((n.left as f64 / full as f64 - 0.886).abs() < 0.002);
+        // T = 0: a cut.
+        let mut n = curve(0.0);
+        n.set_speed(&[1.0], 0);
+        assert_eq!(n.left, 0);
+        assert_eq!(n.current(), &[1.0]);
+        // Already there: nothing moves.
+        let mut n = curve(1.0);
+        n.set_speed(&[1.0], full);
+        assert_eq!(n.left, 0);
+    }
+
+    #[test]
+    fn a_fade_turns_around_and_changes_speed_without_a_jump() {
+        let full = 9_600; // 200 ms
+        let mut n = curve(0.0);
+        n.set_speed(&[1.0], full);
+        advance(&mut n, 4_800); // half-way
+        let p = n.current()[0];
+        assert!((p - 0.5).abs() < 1e-4, "{p}");
+        // The tally flips back: closing from 0.5, half of T, no jump.
+        n.set_speed(&[0.0], full);
+        assert_eq!(n.current()[0], p);
+        assert_eq!(n.left, 4_800);
+        assert!((n.at(0, 0) - (p - 1.0 / full as f32)).abs() < 1e-6);
+        advance(&mut n, 2_400);
+        assert!((n.current()[0] - 0.25).abs() < 1e-4);
+        // A new transition time mid-fade (400 ms): on from 0.25 at the new speed.
+        n.set_speed(&[0.0], 2 * full);
+        assert!((n.current()[0] - 0.25).abs() < 1e-4);
+        assert_eq!(n.left, 4_800);
+        // A new depth mid-fade (−20 dB): on from where it is.
+        let d = position_of_gain(0.1) as f32;
+        let before = n.current()[0];
+        n.set_speed(&[d], 2 * full);
+        assert_eq!(n.current()[0], before);
+        assert_eq!(
+            n.left,
+            ((before - d).abs() * 2.0 * full as f32).round() as u32
+        );
+        advance(&mut n, 19_200);
+        assert_eq!(n.current()[0], d);
+        // A fixed length (no transition time): the strip's fade time, whatever
+        // the distance.
+        n.set(&[1.0], 4_800);
+        assert_eq!(n.left, 4_800);
+    }
+
+    #[test]
+    fn curve_steps_follow_the_sine_and_advance_once_per_block() {
+        const B: usize = 48;
+        let mut b = PlanBuilder::new(B);
+        let src = b.buffers(1);
+        b.step(Step::Patch {
+            input: 0,
+            channel: 0,
+            dst: b.buffer(src, 0),
+        });
+        let pos = b.curve_node(7, 0.0, 0);
+        // Two readers in one block: a gain and a send that follows.
+        let wet = b.buffers(1);
+        b.step(Step::CurveGain {
+            node: pos,
+            src,
+            dst: wet,
+        });
+        let bus = b.buffers(1);
+        b.step(Step::Clear { dst: bus });
+        let send = b.node(8, &[1.0], 0);
+        let coefficients = b.coefficients(&[1.0]);
+        b.step(Step::SendCurve {
+            node: send,
+            curve: pos,
+            src,
+            dst: bus,
+            coefficients,
+        });
+        b.step(Step::Output { src: wet, slot: 0 });
+        b.step(Step::Output { src: bus, slot: 1 });
+        b.step(Step::Advance { node: pos });
+        let mut plan = b.finish();
+        // 4 blocks for the whole way.
+        assert!(plan.set_param_speed(7, &[1.0], 4 * B as u32));
+        let inputs = TestInputs(vec![vec![vec![1.0; B]]]);
+        let mut out = TestOutputs::default();
+        for k in 0..5 {
+            plan.process((k * B) as u64, &inputs, &mut out);
+        }
+        for (i, (g, s)) in out.0[0][0].iter().zip(&out.0[1][0]).enumerate() {
+            let p = ((i + 1) as f32 / (4 * B) as f32).min(1.0);
+            let want = equal_power(p);
+            assert!((g - want).abs() < 1e-5, "{i}: {g} {want}");
+            assert!((s - want).abs() < 1e-5, "{i}: send {s} {want}");
+        }
+        // A swap carries the position node as it is (mid-fade too).
+        assert!(plan.set_param_speed(7, &[0.0], 4 * B as u32));
+        plan.process(5 * B as u64, &inputs, &mut out);
+        let mut b = PlanBuilder::new(B);
+        let pos2 = b.curve_node(7, 1.0, 480);
+        b.step(Step::Advance { node: pos2 });
+        let mut next = b.finish();
+        next.carry = vec![(pos2, pos)];
+        next.adopt(&mut plan, 480);
+        assert_eq!(next.nodes[0].current(), plan.nodes[pos as usize].current());
+        assert_eq!(next.nodes[0].target(), &[0.0]);
+        assert_eq!(next.nodes[0].left, 3 * B as u32);
     }
 }
