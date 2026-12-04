@@ -428,7 +428,7 @@ async fn players_and_transport() {
     assert_eq!(p["remaining_samples"], 48_000 - 2 * BLOCK);
     // Pause (10 ms fade), resume, cue, stop.
     let (_, p) = post("/api/v1/players/pl-1/pause", json!({})).await;
-    assert_eq!(p["state"], "playing", "fading into the pause");
+    assert_eq!(p["state"], "paused", "the 10 ms fade is internal (D343)");
     h.run(5);
     let (_, p) = call(&h, "GET", "/api/v1/players/pl-1", Body::empty()).await;
     assert_eq!(p["state"], "paused");
@@ -690,4 +690,92 @@ async fn crossfade_load_while_playing() {
         (p["clip"].as_str(), p["state"].as_str()),
         (Some("c-2"), Some("playing"))
     );
+}
+
+/// Transport answers show the state the command leads to (D343): `pause`
+/// reads paused during its 10 ms fade; a cue keeps a player stopped, paused
+/// or playing, wherever it goes.
+#[tokio::test]
+async fn answers_show_the_state_a_command_leads_to() {
+    let h = TestHost::new(64 << 20);
+    upload(&h, wav(1.0), "?filename=a.wav").await;
+    let post = |uri: &'static str, b: Value| {
+        let h = h.clone();
+        async move { json_call(&h, "POST", uri, b).await }
+    };
+    let state = |p: &Value| {
+        (
+            p["state"].as_str().map(str::to_owned),
+            p["position_samples"].as_u64(),
+        )
+    };
+    let s = |st: &str, pos: u64| (Some(st.to_owned()), Some(pos));
+    post("/api/v1/players/pl-1/load", json!({"clip": "c-1"})).await;
+    // Cue on a stopped player: stopped there (not paused), at the in point
+    // and elsewhere.
+    let (st, p) = post(
+        "/api/v1/players/pl-1/cue",
+        json!({"position_samples": 12_000}),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(state(&p), s("stopped", 12_000));
+    let (_, p) = post("/api/v1/players/pl-1/cue", json!({"position_samples": 0})).await;
+    assert_eq!(state(&p), s("stopped", 0));
+    // Play from a cued position, then pause: paused at once, the position
+    // settles where the fade ends (10 ms on) and reads paused all along.
+    post(
+        "/api/v1/players/pl-1/cue",
+        json!({"position_samples": 6_000}),
+    )
+    .await;
+    let (_, p) = post("/api/v1/players/pl-1/play", json!({})).await;
+    assert_eq!(state(&p), s("playing", 6_000 + 2 * BLOCK as u64));
+    // After the resume's 10 ms fade in (a pause during it turns back from
+    // where it is).
+    h.run(3);
+    let (_, p) = post("/api/v1/players/pl-1/pause", json!({})).await;
+    assert_eq!(p["state"], "paused");
+    for _ in 0..6 {
+        h.run(1);
+        let (_, p) = call(&h, "GET", "/api/v1/players/pl-1", Body::empty()).await;
+        assert_eq!(p["state"], "paused");
+    }
+    let (_, p) = call(&h, "GET", "/api/v1/players/pl-1", Body::empty()).await;
+    let paused_at = 6_000 + 6 * BLOCK as u64 + 480;
+    assert_eq!(state(&p), s("paused", paused_at));
+    // Cue on a paused player: paused there, the in point too.
+    let (_, p) = post("/api/v1/players/pl-1/cue", json!({"position_samples": 0})).await;
+    assert_eq!(state(&p), s("paused", 0));
+    let (_, p) = post(
+        "/api/v1/players/pl-1/cue",
+        json!({"position_samples": 30_000}),
+    )
+    .await;
+    assert_eq!(state(&p), s("paused", 30_000));
+    // Play during the pause's fade: playing on (the fade turns back).
+    let (_, p) = post("/api/v1/players/pl-1/play", json!({})).await;
+    assert_eq!(p["state"], "playing");
+    let (_, p) = post("/api/v1/players/pl-1/pause", json!({})).await;
+    assert_eq!(p["state"], "paused");
+    let (_, p) = post("/api/v1/players/pl-1/play", json!({})).await;
+    assert_eq!(p["state"], "playing");
+    // Cue on a playing player: playing on from there.
+    let (_, p) = post(
+        "/api/v1/players/pl-1/cue",
+        json!({"position_samples": 1_000}),
+    )
+    .await;
+    assert_eq!(state(&p), s("playing", 1_000 + 2 * BLOCK as u64));
+    // Stop, then a cue: stopped.
+    post("/api/v1/players/pl-1/stop", json!({})).await;
+    let (_, p) = post(
+        "/api/v1/players/pl-1/cue",
+        json!({"position_samples": 2_000}),
+    )
+    .await;
+    assert_eq!(state(&p), s("stopped", 2_000));
+    // Play from a stopped cue: from there.
+    let (_, p) = post("/api/v1/players/pl-1/play", json!({})).await;
+    assert_eq!(state(&p), s("playing", 2_000 + 2 * BLOCK as u64));
 }

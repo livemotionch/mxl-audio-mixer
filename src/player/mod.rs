@@ -325,7 +325,9 @@ impl Players {
         self.recue(slot, sink, start, false, false)
     }
 
-    /// Go to `pos`: a playing player plays on from there, else it waits there.
+    /// Go to `pos`. A cue only moves the position (D343): a playing (or
+    /// fading) player plays on from there, a paused one stays paused there,
+    /// a stopped one stays stopped there.
     pub fn cue(&mut self, mix: &Mix, sink: &mut dyn Sink, id: &str, pos: u64) -> Result<()> {
         let slot = Self::slot(mix, id)?;
         let clip = self.loaded(slot, id)?;
@@ -342,7 +344,7 @@ impl Players {
         }
         let (state, _) = self.state(slot, sink);
         let play = matches!(state, PlayState::Playing | PlayState::Fading);
-        self.recue(slot, sink, pos, play, !play && pos != c.in_samples)
+        self.recue(slot, sink, pos, play, state == PlayState::Paused)
     }
 
     /// Fade out over `ms` (default the clip's fade out, at least 10 ms), then

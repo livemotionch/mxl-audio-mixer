@@ -186,8 +186,10 @@ async fn run(mut socket: WebSocket, app: App) {
                 if changed.is_err() {
                     break;
                 }
-                // A command reaches the DSP thread in the next block.
-                tokio::time::sleep(Duration::from_millis(5)).await;
+                // Like a transport answer: after the DSP thread ran the
+                // command (two blocks, at most 50 ms), so the push shows the
+                // state it leads to (D338, D343).
+                crate::player_api::Host::settle(&app).await;
                 player_changes.mark_unchanged();
                 let (p, _) = players_json(&app);
                 last_players = p.clone();
