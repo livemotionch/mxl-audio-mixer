@@ -419,6 +419,7 @@ fn patch_label(patch: &Option<Patch>) -> String {
         Some(Patch::Talkback(t)) => format!("tb:{}", t.talkback),
         Some(Patch::Signal(p)) => format!("{}.{}", p.signal, p.channel),
         Some(Patch::Output(p)) => format!("out:{}.{}", p.output, p.channel),
+        Some(Patch::Player(p)) => format!("{}.{}", p.player, p.channel),
         None => String::new(),
     }
 }

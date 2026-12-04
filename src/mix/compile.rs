@@ -943,6 +943,19 @@ impl Compiler {
                                     }
                                     _ => None,
                                 },
+                                // A player (D333): engine input after the
+                                // talkback slots, channel 1 = L.
+                                Some(Patch::Player(p)) => {
+                                    crate::mix::player::player_slot(&p.player).map(|slot| {
+                                        (
+                                            (c.compiler.talk_base
+                                                + crate::engine::talk::MAX_TALK
+                                                + slot)
+                                                as u32,
+                                            (p.channel.clamp(1, 2) - 1) as u32,
+                                        )
+                                    })
+                                }
                                 Some(Patch::Signal(_)) | None => None,
                             };
                             resolved.push(at);
@@ -1115,7 +1128,7 @@ impl Compiler {
                         })
                         .collect();
                     let shape = hash((format_name(s.format), chain_sig));
-                    let afv = s.afv.is_some_and(|a| a.enabled).then(|| {
+                    let afv = (s.afv.is_some_and(|a| a.enabled) && !s.reads_player()).then(|| {
                         let g = c.compiler.afv.get(&s.id).copied().unwrap_or(0.0);
                         (format!("strip/{}/afv", s.id), shape, vec![g; n])
                     });
@@ -2598,6 +2611,55 @@ mod tests {
         assert_eq!(direct.len(), 1, "mono, the strip's format");
         let want = 0.5 * Db(-6.0).gain() as f32;
         assert!((direct[0][0] - want).abs() < 1e-6, "{}", direct[0][0]);
+    }
+
+    #[test]
+    fn a_player_strip_reads_the_player_inputs() {
+        use crate::mix::model::{Afv, Patch, PlayerPoint};
+        use crate::mix::player::PlayerConfig;
+        let mut m = Mix {
+            players: (1..=3).map(PlayerConfig::new).collect(),
+            ..Mix::default()
+        };
+        let mut s = strip("jingles", Format::Stereo, 1);
+        s.patch = vec![
+            Some(Patch::Player(PlayerPoint {
+                player: "pl-3".into(),
+                channel: 1,
+            })),
+            Some(Patch::Player(PlayerPoint {
+                player: "pl-3".into(),
+                channel: 2,
+            })),
+        ];
+        // AFV does not act on a player strip (no tally): it is not closed.
+        s.afv = Some(Afv {
+            enabled: true,
+            depth_db: Db::MINUS_INF,
+            fade_in_ms: 0.0,
+            fade_out_ms: 0.0,
+        });
+        m.strips.push(s);
+        m.outputs.push(Output {
+            signal: "jingles".into(),
+            format: None,
+            commit_samples: None,
+            tap: None,
+        });
+        assert_eq!(m.validate(2, 48), Ok(()));
+        let slots = HashMap::from([("jingles".to_string(), 3)]);
+        // Two MXL inputs: the talkback slots from 2, the players after them.
+        let mut compiler = Compiler::with_talk_base(2);
+        let mut c = compiler.compile(&m, 48, 0, &slots, &HashMap::new());
+        let base = 2 + crate::engine::talk::MAX_TALK;
+        let mut lanes = vec![vec![vec![0.0; 48]]; base + 3];
+        lanes[base + 2] = vec![vec![0.25; 48], vec![-0.5; 48]];
+        let out = run(&mut c, &Inputs(lanes), 1);
+        let o = &out.0[&3];
+        assert!(
+            (o[0][0] - 0.25).abs() < 1e-6 && (o[1][0] + 0.5).abs() < 1e-6,
+            "{o:?}"
+        );
     }
 
     #[test]

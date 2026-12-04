@@ -8,6 +8,7 @@ pub mod format;
 pub mod logic;
 pub mod model;
 pub mod operations;
+pub mod player;
 pub mod reformat;
 pub mod rollback;
 pub mod room;

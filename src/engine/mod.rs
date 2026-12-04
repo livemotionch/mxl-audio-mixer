@@ -17,6 +17,7 @@
 mod dsp;
 pub mod meter;
 pub mod plan;
+pub mod player;
 pub mod proc;
 pub mod roundtrip;
 pub mod talk;
@@ -116,6 +117,9 @@ pub enum Command {
     ClearTalk {
         slot: usize,
     },
+    /// An audio player's load or transport (engine input `inputs + MAX_TALK +
+    /// player`, D333).
+    Player(player::PlayerCommand),
 }
 
 /// A message from the DSP thread back: things it must not free itself.
@@ -126,6 +130,7 @@ pub enum Returned {
     Loudness(Box<SegmentMeter>),
     Stream(Box<rtrb::Producer<f32>>),
     Talk(Box<rtrb::Consumer<f32>>),
+    Player(Box<player::Session>),
 }
 
 /// An output's writer with its commit staging (§4.3: the commit size is separate
@@ -240,6 +245,8 @@ pub struct EngineCounters {
     pub inputs: Vec<InputCounters>,
     pub outputs: Vec<OutputCounters>,
     pub talk: Vec<talk::TalkCounters>,
+    /// The audio players (D333).
+    pub players: player::BankCounters,
 }
 
 impl EngineCounters {
@@ -267,6 +274,7 @@ impl EngineCounters {
             talk: (0..talk::MAX_TALK)
                 .map(|_| talk::TalkCounters::default())
                 .collect(),
+            players: player::BankCounters::default(),
         }
     }
 

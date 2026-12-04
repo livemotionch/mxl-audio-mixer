@@ -8,6 +8,7 @@ use std::time::Duration;
 use mxl::Error as MxlError;
 
 use super::plan::{InputSource, OutputSink};
+use super::player::PlayerBank;
 use super::talk::{TalkIn, MAX_TALK};
 use super::{
     Command, EngineConfig, EngineCounters, OutputWriter, Plan, Returned, BLOCK_BUCKETS_US,
@@ -87,11 +88,17 @@ impl Input {
 struct Inputs<'a> {
     inputs: &'a [Input],
     talks: &'a [TalkIn],
+    players: &'a PlayerBank,
     block: usize,
 }
 
 impl InputSource for Inputs<'_> {
     fn channel(&self, input: usize, channel: usize) -> Option<&[f32]> {
+        if input >= self.inputs.len() + MAX_TALK {
+            return self
+                .players
+                .channel(input - self.inputs.len() - MAX_TALK, channel);
+        }
         if input >= self.inputs.len() {
             let t = self.talks.get(input - self.inputs.len())?;
             return (channel == 0 && t.ring.is_some()).then_some(&t.buffer[..self.block]);
@@ -425,6 +432,7 @@ pub(super) fn run(
     let mut streams: Vec<Option<Box<rtrb::Producer<f32>>>> =
         (0..MAX_STREAMS).map(|_| None).collect();
     let mut talks: Vec<TalkIn> = (0..MAX_TALK).map(|_| TalkIn::new(block)).collect();
+    let mut players = PlayerBank::new(block);
     let mut plan: Option<Box<Plan>> = None;
     let mut stopping = false;
     // The fade-out takes FADE_SAMPLES; a few blocks more cover a full commit.
@@ -592,6 +600,9 @@ pub(super) fn run(
                         t.reset();
                     }
                 }
+                Command::Player(c) => players.command(c, &mut |s| {
+                    let _ = returned.push(Returned::Player(s));
+                }),
             }
         }
 
@@ -722,12 +733,16 @@ pub(super) fn run(
         for (t, c) in talks.iter_mut().zip(&counters.talk) {
             t.read(block, c);
         }
+        players.process(start + b, &counters.players, &mut |s| {
+            let _ = returned.push(Returned::Player(s));
+        });
         if let Some(p) = plan.as_mut() {
             p.process(
                 start,
                 &Inputs {
                     inputs: &inputs,
                     talks: &talks,
+                    players: &players,
                     block,
                 },
                 &mut Outputs {
@@ -815,6 +830,9 @@ pub(super) fn run(
             let _ = returned.push(Returned::Talk(r));
         }
     }
+    players.drain(&mut |s| {
+        let _ = returned.push(Returned::Player(s));
+    });
 }
 
 /// The largest extra delay among `sources` this block was read with, and the

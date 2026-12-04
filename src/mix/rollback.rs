@@ -40,6 +40,12 @@ pub const PATCH_EXACT: &str = "patch_exact";
 pub const CHAIN_EXACT: &str = "chain_exact";
 /// The field beside a layout page's `signals` with its empty places (D5, 1.7.0).
 pub const SIGNALS_EXACT: &str = "signals_exact";
+/// The fields beside a strip's `patch` / `patch_b` with their exact entries
+/// when one reads an audio player (D333, Livemotion fork 1.7.3-lm.2). Older
+/// versions read the player channels as `null` (silent): their `Patch` is an
+/// untagged enum a repair cannot fix, and they put `patch_exact` back.
+pub const PATCH_PLAYERS: &str = "patch_players";
+pub const PATCH_B_PLAYERS: &str = "patch_b_players";
 
 /// A node 1.5.1 knows (in the flow: a node on a direct out's path is not
 /// written into 1.5.1's chain).
@@ -214,6 +220,30 @@ pub fn for_saving(mix: &Mix) -> Value {
             }
         }
     }
+    // Channels that read a player (D333): silent in older versions, exact
+    // beside (also in `patch_exact`, which they restore).
+    for (k, s) in mix.strips.iter().enumerate() {
+        use super::model::Patch;
+        let player = |p: &Option<Patch>| matches!(p, Some(Patch::Player(_)));
+        for (field, exact, patch) in [
+            ("patch", PATCH_PLAYERS, &s.patch),
+            ("patch_b", PATCH_B_PLAYERS, &s.patch_b),
+        ] {
+            if !patch.iter().any(player) {
+                continue;
+            }
+            let strip = &mut v["strips"][k];
+            strip[exact] = serde_json::to_value(patch).unwrap_or_default();
+            for (i, p) in patch.iter().enumerate() {
+                if player(p) {
+                    strip[field][i] = Value::Null;
+                    if field == "patch" && strip.get(PATCH_EXACT).is_some() {
+                        strip[PATCH_EXACT][i] = Value::Null;
+                    }
+                }
+            }
+        }
+    }
     // Empty places in a bank (D5): older versions read no `null` there; the
     // bank without them, exact beside.
     for (l, layout) in mix.layouts.iter().enumerate() {
@@ -277,6 +307,12 @@ pub fn restore(v: &mut Value) {
     for s in array(v, "strips") {
         if let Some(exact) = s.as_object_mut().and_then(|o| o.remove(PATCH_EXACT)) {
             s["patch"] = exact;
+        }
+        if let Some(exact) = s.as_object_mut().and_then(|o| o.remove(PATCH_PLAYERS)) {
+            s["patch"] = exact;
+        }
+        if let Some(exact) = s.as_object_mut().and_then(|o| o.remove(PATCH_B_PLAYERS)) {
+            s["patch_b"] = exact;
         }
     }
     parents(v, |obj| {

@@ -228,6 +228,10 @@ pub fn strip_input(s: &Strip) -> Option<usize> {
 /// that input's tally receivers is activated (TSL is then ignored), else its TSL
 /// tally index, else none.
 pub fn strip_tally(s: &Strip, is07: &Is07Tally, tsl: &Tally) -> TallyState {
+    // A player strip has no tally (D333).
+    if s.reads_player() {
+        return TallyState::NONE;
+    }
     if let Some(state) = strip_input(s).and_then(|i| is07.state(i)) {
         return state;
     }
@@ -250,6 +254,10 @@ pub fn strip_tally(s: &Strip, is07: &Is07Tally, tsl: &Tally) -> TallyState {
 /// its depth otherwise; `None` with AFV off. A lost IS-07 link keeps the held
 /// Program (D58).
 pub fn afv_gain(s: &Strip, tally: TallyState) -> Option<f32> {
+    // AFV does not act on a player strip (D333).
+    if s.reads_player() {
+        return None;
+    }
     let a = s.afv.filter(|a| a.enabled)?;
     Some(if tally.program {
         1.0

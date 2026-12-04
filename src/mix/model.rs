@@ -113,8 +113,17 @@ pub struct OutputPoint {
     pub channel: usize,
 }
 
+/// Channel `channel` (1 = L, 2 = R) of audio player `player` (`pl-<k>`,
+/// Livemotion fork, D333). A player is stereo; a mono clip plays on both.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlayerPoint {
+    pub player: String,
+    pub channel: usize,
+}
+
 /// One strip channel's source: an input channel, a talkback mic, a signal of
-/// the mix or a virtual output (D1).
+/// the mix, a virtual output (D1) or an audio player (D333).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Patch {
@@ -122,6 +131,7 @@ pub enum Patch {
     Talkback(TalkbackPoint),
     Signal(SignalPoint),
     Output(OutputPoint),
+    Player(PlayerPoint),
 }
 
 impl From<PatchPoint> for Patch {
@@ -507,6 +517,13 @@ impl Strip {
     /// both count for the signal order and loops.
     pub fn patches(&self) -> impl Iterator<Item = &Option<Patch>> {
         self.patch.iter().chain(&self.patch_b)
+    }
+
+    /// The active input set reads an audio player (D333): no tally, no AFV.
+    pub fn reads_player(&self) -> bool {
+        self.active_patch()
+            .iter()
+            .any(|p| matches!(p, Some(Patch::Player(_))))
     }
 }
 
@@ -969,6 +986,12 @@ pub struct Mix {
     /// Logic macros: sub-graphs used as blocks (§11.3).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub logic_macros: Vec<super::logic::Macro>,
+    /// Audio players (Livemotion fork, D333); left out while none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub players: Vec<super::player::PlayerConfig>,
+    /// Cart pages (D333); left out while none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub carts: Vec<super::player::CartPage>,
 }
 
 /// What a signal id names.
@@ -1116,7 +1139,12 @@ impl Mix {
 
     /// A new show: empty, with the `downmix.json` reference as its down-mix (C8).
     pub fn fresh() -> Self {
-        let mut m = Self::default();
+        let mut m = Self {
+            players: (1..=super::player::DEFAULT_PLAYERS)
+                .map(super::player::PlayerConfig::new)
+                .collect(),
+            ..Self::default()
+        };
         let set = super::downmix::DownmixSet::reference();
         m.settings.downmix_set = Some(set.id.clone());
         m.settings.downmixes.push(set);
@@ -1195,6 +1223,7 @@ impl Mix {
             }
         }
         super::show::validate(self)?;
+        super::player::validate(self)?;
         super::room::validate(self, inputs)?;
         super::vca::validate(self)?;
         super::auto::validate(self)?;
@@ -1242,6 +1271,21 @@ impl Mix {
                     }
                     Patch::Output(p) => {
                         self.check_output_point(&s.id, p)?;
+                        continue;
+                    }
+                    Patch::Player(p) => {
+                        if !self.players.iter().any(|x| x.id == p.player) {
+                            return Err(format!(
+                                "strip {}: player {} does not exist",
+                                s.id, p.player
+                            ));
+                        }
+                        if !(1..=2).contains(&p.channel) {
+                            return Err(format!(
+                                "strip {}: player channel {} is not 1 or 2",
+                                s.id, p.channel
+                            ));
+                        }
                         continue;
                     }
                     Patch::Talkback(t) => {
@@ -2035,7 +2079,7 @@ impl Mix {
                 self.virtual_source(&o.output),
                 Some(OutputSource::Input { input: i, .. }) if *i == input
             ),
-            Patch::Signal(_) => false,
+            Patch::Signal(_) | Patch::Player(_) => false,
         };
         let mut feeds: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for s in &self.sends {
