@@ -201,6 +201,9 @@ body.dragging-node, body.dragging-node * { user-select: none; cursor: grabbing !
 .sname .afv { font-weight: 700; color: var(--muted); }
 .sname .afv.open { color: var(--ok); }
 .strip.onair .sname .afv.open { color: #fff; }
+.strip.tallylost .sname { box-shadow: inset 0 -3px 0 var(--muted); }
+.sname .tlost { font-weight: 700; color: var(--warn); }
+.strip.onair .sname .tlost { color: #fff; }
 .lamp { display: inline-block; width: .8rem; height: .8rem; border-radius: 50%; background: var(--chip); vertical-align: middle; }
 .lamp.c1 { background: var(--bad); }
 .lamp.c2 { background: var(--ok); }

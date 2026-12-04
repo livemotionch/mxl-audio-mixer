@@ -693,6 +693,13 @@ The control room is a dedicated part of the engine and UI, not just another bus.
   - **audio-follows-video (AFV)** is a per-strip option: the strip opens (fade, depth and
     times configurable) when its mapped tally index is on air (LH), and closes
     otherwise.
+- **IS-07 (Livemotion fork):** every input has two boolean NMOS IS-07 receivers (WebSocket
+  transport), Program and Preview, described `MXL audio input {n} Tally Program` /
+  `… Preview`. A controller connects them over IS-05 to the tally of the Source the input
+  carries. While one of them is activated, the strips of that input follow it (Program:
+  AFV opens; Preview: green) and ignore their TSL tally index; a lost link holds the last
+  state and is shown. Status per strip and input: `tally_state {program, preview, link,
+  path}`; metric `tally_latency_seconds`.
 - A vision mixer may do AFV for its own programme audio. The mixer's AFV is for
   productions where the audio console owns the programme mix.
 

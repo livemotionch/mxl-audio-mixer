@@ -1,11 +1,13 @@
 name: publish
 
-# G11: ghcr.io/leeo86/mxl-audio-mixer. On main: git-<sha7> and nightly-dev; on a
-# vX.Y.Z tag: X.Y.Z, X.Y and X. Tags are never moved by hand.
+# G11: ghcr.io/<repository owner>/mxl-audio-mixer (ghcr.io/leeo86/… upstream,
+# ghcr.io/livemotionch/… in the Livemotion fork). On main: git-<sha7> and
+# nightly-dev; on a vX.Y.Z tag: X.Y.Z, X.Y and X; on a fork tag vX.Y.Z-lm.N only
+# X.Y.Z-lm.N. Tags are never moved by hand.
 on:
   push:
     branches: [main]
-    tags: ["v*.*.*"]
+    tags: ["v*.*.*", "v*.*.*-lm.*"]
 
 permissions:
   contents: read
@@ -26,11 +28,12 @@ jobs:
         id: tags
         run: |
           set -eu
-          image=ghcr.io/leeo86/mxl-audio-mixer
+          owner=$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')
+          image=ghcr.io/${owner}/mxl-audio-mixer
           sha7=$(git rev-parse --short=7 HEAD)
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             ver="${GITHUB_REF#refs/tags/v}"
-            [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+            [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-lm\.[0-9]+)?$ ]]
             # The binary reports the crate version (/api/v1/status, the export).
             crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
             web=$(sed -n 's/^  "version": "\(.*\)",$/\1/p' web/package.json | head -1)
@@ -38,7 +41,11 @@ jobs:
               echo "::error::tag v${ver}, but Cargo.toml is ${crate} and web/package.json is ${web}"
               exit 1
             fi
-            echo "list=${image}:${ver},${image}:${ver%.*},${image}:${ver%%.*}" >> "$GITHUB_OUTPUT"
+            if [[ "$ver" == *-lm.* ]]; then
+              echo "list=${image}:${ver}" >> "$GITHUB_OUTPUT"
+            else
+              echo "list=${image}:${ver},${image}:${ver%.*},${image}:${ver%%.*}" >> "$GITHUB_OUTPUT"
+            fi
             echo "version=${ver}" >> "$GITHUB_OUTPUT"
           else
             echo "list=${image}:git-${sha7},${image}:nightly-dev" >> "$GITHUB_OUTPUT"
@@ -54,7 +61,7 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
           labels: |
-            org.opencontainers.image.source=https://github.com/LeeO86/mxl-audio-mixer
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.version=${{ steps.tags.outputs.version }}
             org.opencontainers.image.licenses=MIT

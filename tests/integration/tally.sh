@@ -2,7 +2,10 @@
 # Tally and audio-follows-video (§10.3) through MXL: TSL UMD 5.0 over UDP and TCP
 # (tsl_send.py, UTF-16 labels), TSL_SCREEN, an AFV strip closed without tally,
 # opened when its index is on air (sample-exact), closed on preview only, its fade,
-# the tally API and metric.
+# the tally API and metric. Then IS-07 (the Livemotion fork): input 1's tally
+# receivers activated over IS-05 against is07-fake-source (is07-kit, $IS07_FAKE_SOURCE
+# and $IS07_PROBE or on the PATH) take precedence over TSL, open the strip on
+# Program, hold it while the link is lost, and hand back to TSL when deactivated.
 # shellcheck source=tests/integration/lib.sh
 source "$(dirname "$0")/lib.sh"
 
@@ -64,6 +67,66 @@ probe 1 1:1:1 2:1:0
 packets=$(curl -fsS "$WEB/metrics" | sed -n 's/^mxl_audio_mixer_tally_packets_total \(.*\)/\1/p')
 ((packets >= 5)) || fail "tally_packets_total $packets"
 pass "AFV removed: vox follows its fader only; $packets packets counted"
+
+# ---- IS-07 (Livemotion fork) ----------------------------------------------------
+FAKE=${IS07_FAKE_SOURCE:-$(command -v is07-fake-source || true)}
+IS07PROBE=${IS07_PROBE:-$(command -v is07-probe || true)}
+if [[ -z "$FAKE" || -z "$IS07PROBE" ]]; then
+    [[ -n "${CI:-}" ]] && fail "is07-kit is not installed (cargo install --git https://github.com/livemotionch/mxl-nmos --tag v0.2.0-lm.1 is07-kit)"
+    log "SKIP: IS-07 part (is07-kit not installed)"
+else
+    FAKE_PORT=${IS07_TEST_PORT:-8925}
+    api PATCH /api/v1/strips/vox '{"afv": {"enabled": true, "depth_db": "-inf", "fade_in_ms": 0, "fade_out_ms": 0}}' >/dev/null
+    python3 "$SEND" udp 127.0.0.1 "$UDP" 2 3 1 0 "Kamera 3"
+    wait_until 3 "vox open by TSL" test "$(tally "d['strips']['vox']['afv_open']")" == True
+    [[ "$(tally "d['strips']['vox']['tally_state']['path']")" == tsl ]] || fail "path before IS-07"
+
+    "$FAKE" --port "$FAKE_PORT" --host "$HOST_IP" "Cam 1 Program" "Cam 1 Preview" \
+        >"$WORK/fake.json" 2>>"$IT_OUT/tally-fake-source.log" &
+    FAKE_PID=$!
+    PIDS+=("$FAKE_PID")
+    wait_until 10 "is07-fake-source" http_ok "http://127.0.0.1:$FAKE_PORT/fake/sources"
+    sender() { python3 -c "import json,sys; print([j['sender_id'] for j in map(json.loads, open('$WORK/fake.json')) if j['name'] == sys.argv[1]][0])" "$1"; }
+    tally_receiver() { json "$NMOS/x-nmos/node/v1.3/receivers" "[r['id'] for r in d if r['description'] == 'MXL audio input 1 Tally $1'][0]"; }
+    PGM_RX=$(tally_receiver Program)
+    PVW_RX=$(tally_receiver Preview)
+    [[ "$(json "$NMOS/x-nmos/node/v1.3/receivers/$PGM_RX" "d['label']")" == "Input 1 Tally Program" ]] || fail "label"
+    "$IS07PROBE" connect "$NMOS/x-nmos/connection/v1.2/single/receivers/$PGM_RX" \
+        "http://127.0.0.1:$FAKE_PORT/x-nmos/connection/v1.2/single/senders/$(sender "Cam 1 Program")" >/dev/null
+    "$IS07PROBE" connect "$NMOS/x-nmos/connection/v1.2/single/receivers/$PVW_RX" \
+        "http://127.0.0.1:$FAKE_PORT/x-nmos/connection/v1.2/single/senders/$(sender "Cam 1 Preview")" >/dev/null
+    wait_until 5 "IS-07 path" test "$(tally "d['strips']['vox']['tally_state']['path']")" == is07
+    wait_until 3 "vox closed (TSL ignored)" test "$(tally "d['strips']['vox']['afv_open']")" == False
+    [[ "$(tally "d['inputs']['1']['tally_state']['link']")" == ok ]] || fail "link $(tally "d['inputs']['1']")"
+    sleep 0.2
+    probe 1 1:1:0 2:1:0
+    pass "IS-07 activated over IS-05: Program off, vox closed although TSL index 3 is on air"
+
+    set_fake() { curl -fsS -X PUT -H 'content-type: application/json' -d "{\"value\": $2}" "http://127.0.0.1:$FAKE_PORT/fake/sources/${1// /%20}" >/dev/null; }
+    set_fake "Cam 1 Preview" true
+    wait_until 3 "preview" test "$(tally "d['strips']['vox']['tally_state']['preview']")" == True
+    set_fake "Cam 1 Program" true
+    wait_until 3 "vox open by IS-07" test "$(tally "d['strips']['vox']['afv_open']")" == True
+    [[ "$(tally "d['strips']['vox']['on_air']")" == True ]] || fail "on_air"
+    sleep 0.2
+    probe 1 1:1:1 2:1:0
+    count=$(curl -fsS "$WEB/metrics" | sed -n 's/^mxl_audio_mixer_tally_latency_seconds_count \(.*\)/\1/p')
+    ((count >= 2)) || fail "tally_latency_seconds_count $count"
+    pass "IS-07 Program on: vox open, sample-exact; Preview shown; $count latencies"
+
+    kill -TERM "$FAKE_PID"
+    wait "$FAKE_PID" 2>/dev/null || true
+    wait_until 15 "link lost" test "$(tally "d['strips']['vox']['tally_state']['link']")" == lost
+    [[ "$(tally "d['strips']['vox']['afv_open']")" == True ]] || fail "AFV did not hold"
+    probe 1 1:1:1 2:1:0
+    pass "IS-07 source gone: link lost, vox holds open (D58)"
+
+    "$IS07PROBE" disconnect "$NMOS/x-nmos/connection/v1.2/single/receivers/$PGM_RX" >/dev/null
+    "$IS07PROBE" disconnect "$NMOS/x-nmos/connection/v1.2/single/receivers/$PVW_RX" >/dev/null
+    wait_until 3 "back to TSL" test "$(tally "d['strips']['vox']['tally_state']['path']")" == tsl
+    [[ "$(tally "d['inputs']")" == "{}" ]] || fail "inputs $(tally "d['inputs']")"
+    pass "IS-07 deactivated: vox follows TSL index 3 again"
+fi
 
 rc=0
 stop_mixer || rc=$?

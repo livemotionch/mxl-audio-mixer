@@ -276,7 +276,7 @@ const fmtSend = (v) => (v <= -60 ? "−∞" : fmtSigned(v));
 <template>
   <section
     class="strip"
-    :class="{ bus, compact, wide: channels >= 8, unfolded: unfolded && canUnfold, selected: selected && !compact, muted: s.mute || !!otherMute, onair: tally?.on_air, preview: tally?.preview && !tally?.on_air }"
+    :class="{ bus, compact, wide: channels >= 8, unfolded: unfolded && canUnfold, selected: selected && !compact, muted: s.mute || !!otherMute, onair: tally?.on_air, preview: tally?.preview && !tally?.on_air, tallylost: tally?.tally_state?.link === 'lost' }"
     :style="{ '--colour': colour || 'var(--border)' }"
     :data-signal="s.id"
     @click="onPick"
@@ -296,7 +296,8 @@ const fmtSend = (v) => (v <= -60 ? "−∞" : fmtSigned(v));
         </button>
         <span class="fmt"
           >{{ s.format }}<span v-if="bus && s.type && s.type !== 'main' && !(s.type === 'minus' && s.minus)" class="sub" :title="`type: ${s.type}`"> {{ { subgroup: "SUB", aux: "AUX", matrix: "MTX", minus: "N-1" }[s.type] }}</span><span v-if="bus && s.minus" class="minus" :title="`mix-minus: ${busName(s.minus.of)} without ${s.minus.without.map((w) => signalOf(w)?.name || w).join(', ')}`"> −{{ busName(s.minus.of) }}</span><span v-if="s.recall_safe" class="safe" title="recall-safe"> S</span
-          ><span v-if="tally?.afv" class="afv" :class="{ open: tally.afv_open }" :title="`audio follows video: tally ${tally.index}, ${tally.afv_open ? 'open' : 'closed'}`"> AFV</span
+          ><span v-if="tally?.afv" class="afv" :class="{ open: tally.afv_open }" :title="`audio follows video: ${tally.tally_state?.path === 'is07' ? `IS-07 tally of input ${tally.input}` : `tally ${tally.index}`}, ${tally.afv_open ? 'open' : 'closed'}`"> AFV</span
+          ><span v-if="tally?.tally_state?.link === 'lost'" class="tlost" title="tally lost: the IS-07 link is down; the last state is held"> LOST</span
           ><VadDot :signal="s.id" /></span
         >
         <div v-if="!compact" class="sicons">

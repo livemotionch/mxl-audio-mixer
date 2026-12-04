@@ -229,6 +229,11 @@ impl Tally {
             .collect()
     }
 
+    /// True once a message for `index` arrived.
+    pub fn seen(&self, index: u16) -> bool {
+        self.lamps.contains_key(&index)
+    }
+
     pub fn preview(&self, index: u16) -> bool {
         self.lamps.get(&index).is_some_and(|(l, _)| l.rh != 0)
     }
