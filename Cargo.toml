@@ -42,6 +42,8 @@ reqwest = { version = "0.13", default-features = false, features = ["json"] }
 # the system certificate store, so a TLS-inspecting proxy whose CA is installed
 # there can fetch it. Set ORT_LIB_LOCATION to skip the download (see the README).
 ort = { version = "=2.0.0-rc.14", default-features = false, features = ["std", "download-binaries", "tls-native"] }
+rubato = "0.16"
+symphonia = { version = "0.5", features = ["wav", "aiff", "flac", "mp3", "aac", "isomp4", "ogg", "vorbis", "pcm", "alac"] }
 
 [dev-dependencies]
 hound = "3.5"

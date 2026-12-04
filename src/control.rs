@@ -163,6 +163,8 @@ pub struct Control {
     tsl_displays: BTreeMap<(String, String), (u16, crate::tally::OutDisplay)>,
     /// The slave's remote link (§13): the master that holds it, takeover deny.
     pub link: crate::link::Takeover,
+    /// The audio players and the pool (Livemotion fork, D333).
+    pub players: crate::player::Players,
 }
 
 impl Control {
@@ -232,7 +234,42 @@ impl Control {
             link: crate::link::Takeover::new(
                 config.link_role == crate::config::LinkRole::Slave && config.link_takeover_deny,
             ),
+            players: crate::player::Players::new(
+                &config.state_dir.join("pool"),
+                config.pool_mb << 20,
+            ),
         }
+    }
+
+    /// Run `f` with the players, the show and the engine; the players' loaded
+    /// clips are written into the show afterwards (saved like a fader move, no
+    /// new revision: the transport is not a show change).
+    pub fn with_players<T>(&mut self, f: impl FnOnce(crate::player_api::Ctx<'_>) -> T) -> T {
+        let out = f(crate::player_api::Ctx {
+            players: &mut self.players,
+            mix: &self.mix,
+            sink: &mut self.engine,
+        });
+        if self.players.store_loaded(&mut self.mix) {
+            self.history.changed(&self.mix);
+            self.mix_save.changed(Instant::now(), SAVE_DELAY);
+        }
+        out
+    }
+
+    /// The players' ends (end actions, a fade's stop), every 10 ms.
+    pub fn players_tick(&mut self) {
+        self.with_players(|c| c.players.tick(c.mix, c.sink));
+    }
+
+    /// After a start: the players load their clips again; what is missing
+    /// goes to `load_warnings`.
+    pub fn restore_players(&mut self) {
+        let warnings = self.with_players(|c| c.players.restore(c.mix, c.sink));
+        for w in &warnings {
+            tracing::warn!("{w}");
+        }
+        self.load_warnings.extend(warnings);
     }
 
     fn minute_of_day() -> u16 {
@@ -1363,6 +1400,7 @@ impl Control {
                 self.outputs.sync(&mut self.engine, &self.node, &specs);
             }
             self.changed();
+            self.players.sync(&self.mix, &mut self.engine);
             return Ok(Staged::Done);
         }
         let mut wait = false;
@@ -1439,6 +1477,7 @@ impl Control {
         self.output_latency = compiled.output_latency;
         self.structure = Some(compiled.structure);
         self.mix = next;
+        self.players.sync(&self.mix, &mut self.engine);
         self.save()?;
         Ok(errors)
     }
@@ -1533,6 +1572,8 @@ impl Control {
                     }
                     _ => PatchState::Missing,
                 },
+                // A player (D333) is there once the mix is valid.
+                Some(Patch::Player(_)) => PatchState::Ok,
                 Some(_) => PatchState::Missing,
             })
             .collect()

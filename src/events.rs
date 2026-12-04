@@ -19,6 +19,14 @@
 //! - `{"type": "analysis", …}` with the meters, for clients that subscribed to it
 //!   (as `values` of `GET /api/v1/analysis`).
 //!
+//! - `{"type": "players", "index": n, "players": […]}` (Livemotion fork, D338)
+//!   on connect, at every change and 10 times a second while a player plays or
+//!   fades: `GET /api/v1/players`, with the mixer sample clock it applies at;
+//! - `{"type": "pool", "pool": …}` on connect and at every change of the pool
+//!   (`GET /api/v1/pool`);
+//! - `{"type": "carts", "carts": …}` on connect and at every change of the cart
+//!   pages (`GET /api/v1/carts`).
+//!
 //! A client may send `{"type": "subscribe", "meters": ["vox", …] | null,
 //! "meter_hz": 25, "analysis": false}`: only those signals' meters (null: all), at
 //! most that often, and the analyser or not. Changes go through the REST API.
@@ -35,6 +43,26 @@ use crate::meters::METER_TICK;
 use crate::ops::{status_json, App};
 
 const STATUS_PERIOD: Duration = Duration::from_millis(200);
+/// The players' push while one plays (10 Hz).
+const PLAYERS_PERIOD: Duration = Duration::from_millis(100);
+
+/// The players message and whether one plays.
+fn players_json(app: &App) -> (Value, bool) {
+    let control = app.control();
+    let (index, mut v) = control.players.list(&control.mix, &control.engine);
+    let playing = control.players.any_playing(&control.mix, &control.engine);
+    v["type"] = json!("players");
+    v["index"] = json!(index);
+    (v, playing)
+}
+
+fn pool_json(app: &App) -> Value {
+    json!({"type": "pool", "pool": app.control().players.pool.json()})
+}
+
+fn carts_json(app: &App) -> Value {
+    json!({"type": "carts", "carts": crate::player_api::carts_json(&app.control().mix)})
+}
 
 pub async fn events(ws: WebSocketUpgrade, State(app): State<App>) -> Response {
     ws.on_upgrade(move |socket| run(socket, app))
@@ -133,8 +161,61 @@ async fn run(mut socket: WebSocket, app: App) {
     if !send(&mut socket, &selected).await {
         return;
     }
+    let mut players_tick = tokio::time::interval(PLAYERS_PERIOD);
+    let (mut player_changes, mut pool_changes) = {
+        let c = app.control();
+        (
+            c.players.revision.subscribe(),
+            c.players.pool_revision.subscribe(),
+        )
+    };
+    let (players, _) = players_json(&app);
+    let pool = pool_json(&app);
+    let mut carts = carts_json(&app);
+    let mut last_players = players.clone();
+    for m in [&players, &pool, &carts] {
+        if !send(&mut socket, m).await {
+            return;
+        }
+    }
+    player_changes.mark_unchanged();
+    pool_changes.mark_unchanged();
     loop {
         tokio::select! {
+            changed = player_changes.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                // A command reaches the DSP thread in the next block.
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                player_changes.mark_unchanged();
+                let (p, _) = players_json(&app);
+                last_players = p.clone();
+                if !send(&mut socket, &p).await {
+                    break;
+                }
+            }
+            changed = pool_changes.changed() => {
+                if changed.is_err() {
+                    break;
+                }
+                pool_changes.mark_unchanged();
+                if !send(&mut socket, &pool_json(&app)).await {
+                    break;
+                }
+            }
+            _ = players_tick.tick() => {
+                // While one plays, or when the state moved by itself (an end).
+                let (p, playing) = players_json(&app);
+                let mut moved = p.clone();
+                moved["index"] = last_players["index"].clone();
+                if playing || moved != last_players {
+                    last_players = p.clone();
+                    if !send(&mut socket, &p).await {
+                        break;
+                    }
+                }
+            }
             event = logic.recv() => match event {
                 Ok(text) => {
                     if socket.send(Message::Text(text.into())).await.is_err() {
@@ -159,6 +240,14 @@ async fn run(mut socket: WebSocket, app: App) {
                     revision = Some(rev);
                     if !send(&mut socket, &mix).await {
                         break;
+                    }
+                    // The cart pages are part of the show.
+                    let c = carts_json(&app);
+                    if c != carts {
+                        carts = c;
+                        if !send(&mut socket, &carts).await {
+                            break;
+                        }
                     }
                 }
                 ticks += 1;

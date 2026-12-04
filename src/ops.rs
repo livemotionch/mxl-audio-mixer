@@ -97,6 +97,7 @@ pub fn router(app: App) -> Router {
         .merge(crate::link::routes())
         .merge(crate::vout_api::routes())
         .merge(crate::sources::routes())
+        .merge(crate::player_api::routes::<App>(app.config.pool_mb << 20))
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             mix_revision,
@@ -231,6 +232,8 @@ pub fn status_json(app: &App) -> Value {
             "listen_back": control.listen_back(),
             "browser_mics": control.talkers.slots().into_keys().collect::<Vec<_>>(),
         },
+        "players": control.players.status(&control.mix, &control.engine),
+        "pool": control.players.pool_status(),
         "preview": {
             "mode": if app.config.preview_publish_url.is_none() { "own" } else { "shared" },
             "child_running": app.mediamtx.running.load(Ordering::Relaxed),
@@ -850,6 +853,29 @@ async fn metrics(State(app): State<App>) -> Response {
             .iter()
             .map(|(g, n)| format!("{{graph=\"{g}\"}} {n}"))
             .collect(),
+    );
+    let (underruns, pool_bytes, playing) =
+        control.players.metric_values(&control.mix, &control.engine);
+    metric(
+        "player_underruns_total",
+        "counter",
+        "Audio players: blocks with frames the reader had not read yet (played as silence), per player.",
+        underruns
+            .iter()
+            .map(|(p, n)| format!("{{player=\"{p}\"}} {n}"))
+            .collect(),
+    );
+    metric(
+        "pool_bytes",
+        "gauge",
+        "Audio pool: bytes of decoded PCM.",
+        vec![format!(" {pool_bytes}")],
+    );
+    metric(
+        "players_playing",
+        "gauge",
+        "Audio players that play or fade.",
+        vec![format!(" {playing}")],
     );
     drop(control);
     metric(

@@ -75,6 +75,7 @@ pub const SETTINGS: &[Setting] = &[
     Setting { name: "MEDIAMTX_ICE_UDP_PORT", default: "8199", description: "WebRTC ICE UDP port of the built-in MediaMTX." },
     Setting { name: "MEDIAMTX_BIN", default: "mediamtx", description: "The built-in MediaMTX executable (the image has it)." },
     Setting { name: "MIXER_MAX_WEB_MONITORS", default: "8", description: "Most personal monitor paths of browser clients at once." },
+    Setting { name: "MIXER_POOL_MB", default: "2048", description: "Size limit of the audio pool (decoded float32 PCM of the players' clips under <MIXER_STATE_DIR>/pool), 1–1048576 MB (Livemotion fork)." },
     Setting { name: "MIXER_LINK_ROLE", default: "off", description: "Remote link (§13): off, master or slave. A master connects to MIXER_LINK_PEERS; a slave accepts them on /api/v1/link." },
     Setting { name: "MIXER_LINK_TOKEN", default: "unset", description: "Pre-shared token of the remote link (a secret: give it from a Kubernetes Secret). Required when the role is not off. Never shown by GET /api/v1/config." },
     Setting { name: "MIXER_LINK_PEERS", default: "unset", description: "Master only: up to 4 WebSocket URLs of slaves, comma-separated (ws:// or wss://), each slave once. ws:// sends the token in clear: trusted networks only." },
@@ -177,6 +178,8 @@ pub struct Config {
     pub mediamtx_ice_udp_port: u16,
     pub mediamtx_bin: String,
     pub max_web_monitors: usize,
+    /// The audio pool's limit in MB (D334).
+    pub pool_mb: u64,
     pub link_role: LinkRole,
     /// Empty when the role is off. Not included in `values`.
     pub link_token: String,
@@ -659,6 +662,7 @@ impl Parser<'_> {
             .map(|(v, _)| v)
             .unwrap_or_else(|| "mediamtx".into());
         let max_web_monitors: usize = self.int("MIXER_MAX_WEB_MONITORS", 8, 0, 64)?;
+        let pool_mb: u64 = self.int("MIXER_POOL_MB", 2048, 1, 1_048_576)?;
         let link_role = match self
             .get("MIXER_LINK_ROLE")
             .map(|(v, _)| v)
@@ -762,6 +766,7 @@ impl Parser<'_> {
             mediamtx_ice_udp_port,
             mediamtx_bin,
             max_web_monitors,
+            pool_mb,
             link_role,
             link_token_digest: crate::link::digest(&link_token),
             link_token,
@@ -861,6 +866,7 @@ impl Config {
             "MEDIAMTX_ICE_UDP_PORT" => self.mediamtx_ice_udp_port.to_string(),
             "MEDIAMTX_BIN" => self.mediamtx_bin.clone(),
             "MIXER_MAX_WEB_MONITORS" => self.max_web_monitors.to_string(),
+            "MIXER_POOL_MB" => self.pool_mb.to_string(),
             "MIXER_LINK_ROLE" => match self.link_role {
                 LinkRole::Off => "off",
                 LinkRole::Master => "master",

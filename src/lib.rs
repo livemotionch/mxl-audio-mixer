@@ -25,6 +25,8 @@ pub mod nmos;
 pub mod operations_api;
 pub mod ops;
 pub mod outputs;
+pub mod player;
+pub mod player_api;
 pub mod preview;
 pub mod preview_api;
 pub mod room_api;

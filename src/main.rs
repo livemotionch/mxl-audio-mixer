@@ -323,6 +323,8 @@ async fn run(mut config: Config) -> ExitCode {
             Err(e) => tracing::error!("saving the mix: {e}"),
         }
     }
+    // The players load their clips again, stopped at the in point (D333).
+    control.restore_players();
     for c in control.current_label_clashes() {
         tracing::warn!("{c}: the designer cannot tell them apart; rename one");
     }
@@ -402,6 +404,7 @@ async fn run(mut config: Config) -> ExitCode {
                     }
                     c.auto_tick();
                     c.logic_tick();
+                    c.players_tick();
                 }
             }
         }
