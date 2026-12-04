@@ -440,7 +440,9 @@ full player UI is the Livemotion stack's audio-mixer UI service.
 
 - **Pool:** an upload (`POST /api/v1/pool/clips`, the file as the raw body, up to
   `MIXER_POOL_MB`) is decoded once (WAV/BWF PCM 16/24/32 and float, AIFF, FLAC,
-  MP3, AAC/M4A, Ogg Vorbis, Ogg Opus), resampled to 48 kHz (rubato, FFT), measured
+  MP3, AAC/M4A, Ogg Vorbis, Ogg Opus; the encoder's delay and padding removed where
+  the file gives them: MP3 LAME tag, M4A edit list or `iTunSMPB`, Ogg granule
+  positions and Opus pre-skip, D344), resampled to 48 kHz (rubato, FFT), measured
   (EBU R128 integrated loudness, LRA, true peak, as heard: a mono clip on both
   channels) and stored as float32 in `<MIXER_STATE_DIR>/pool/` (`c-<n>.f32`,
   `c-<n>.json`, `c-<n>.peaks.json`: peaks per 10 ms). Mono or stereo only (415
@@ -450,7 +452,10 @@ full player UI is the Livemotion stack's audio-mixer UI service.
   page it was played from).
 - **Transport:** `load` (while it plays: `cut`, the old clip fades in 10 ms, or
   `crossfade` over the player's `crossfade_ms`, equal power), `play`, `pause` and
-  a resume (10 ms fades, the position kept), `stop` (to the in point), `cue`,
+  a resume (10 ms fades, the position kept; the player reads `paused` from the
+  command on), `stop` (to the in point), `cue` (moves the position only: a
+  playing player plays on there, a paused one stays paused, a stopped one stays
+  stopped),
   `fade` (over the clip's fade out or a given time, at least 10 ms, then stop),
   `loop`, `unload`. A command takes effect at the next DSP block, sample-exact; a
   loop jumps from the out point to the loop point without a fade; the clip's fade
@@ -1413,7 +1418,7 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | `GET /api/v1/pool/clips/<id>/waveform` | `{"step_samples": 480, "channels", "peaks": [[…], …]}` (max \|x\| per 10 ms, 3 decimals) |
 | `GET`, `PUT /api/v1/players` | the players (`id`, `name`, `clip`, `state` `empty`/`stopped`/`playing`/`paused`/`fading`, `position_samples`, `remaining_samples`, `loop`, `load_mode`, `crossfade_ms`, `underruns`); PUT `{"count"}` 0–16 (409 removing one that plays or a strip reads) |
 | `GET`, `PATCH /api/v1/players/<id>` | one player; PATCH `{"name"?, "load_mode"?, "crossfade_ms"?}` |
-| `POST /api/v1/players/<id>/<action>` | `load` `{"clip", "play"?}`, `play`, `pause`, `stop`, `cue` `{"position_samples"}`, `fade` `{"ms"?}`, `loop` `{"on"}`, `unload`; answers the player after the DSP thread ran it (404 unknown player or clip, 409 nothing loaded) |
+| `POST /api/v1/players/<id>/<action>` | `load` `{"clip", "play"?}`, `play`, `pause`, `stop`, `cue` `{"position_samples"}`, `fade` `{"ms"?}`, `loop` `{"on"}`, `unload`; answers the player after the DSP thread ran it, with the state the command leads to (D343): `pause` → `paused` at once (its 10 ms fade is internal; `position_samples` settles where the fade ends); `cue` keeps the state: `playing` plays on from there, `paused` stays `paused`, `stopped` stays `stopped` (at the in point and elsewhere); 404 unknown player or clip, 409 nothing loaded |
 | `GET`, `PUT /api/v1/carts` | `{"pages": [{"id", "name", "player", "keys": [{"clip", "player"} \| null, …]}]}`; PUT replaces all (400 unknown clip or player) |
 | `POST /api/v1/carts/<page>/keys/<index>/play` | play the key on its player (load and play; stop if it plays that clip): the player |
 | `GET`, `PUT /api/v1/afv` | `{"transition_ms": n \| null}`: the mix's AFV transition time, 0–10 000 ms, `null` unset (Livemotion fork; above, "Audio-follows-video") |

@@ -712,11 +712,13 @@ The control room is a dedicated part of the engine and UI, not just another bus.
 
 ### 10.4 Audio players and the audio pool (Livemotion fork, 1.7.3-lm.2)
 
-Concept: lm-mxl-stack `docs/audio-player.md` §4; decisions D333–D338.
+Concept: lm-mxl-stack `docs/audio-player.md` §4; decisions D333–D338, D343, D344.
 
 - **Pool:** clips uploaded once (`POST /api/v1/pool/clips`, the raw file, at most
   `MIXER_POOL_MB`), decoded (symphonia: WAV/BWF, AIFF, FLAC, MP3, AAC/M4A, Ogg Vorbis;
-  libopus: Ogg Opus), resampled to 48 kHz (rubato), measured (EBU R128, LRA, true
+  libopus: Ogg Opus) without the encoder's delay and padding where the file gives them
+  (MP3 LAME tag, M4A edit list or `iTunSMPB`, Ogg granule positions and Opus pre-skip;
+  D344), resampled to 48 kHz (rubato), measured (EBU R128, LRA, true
   peak, as heard) and stored as float32 in `<MIXER_STATE_DIR>/pool/`; mono or stereo
   only. Per clip non-destructive in/out and loop points, fades with a curve (linear,
   equal-power, dB, S-curve), gain (normalise), loop and end action (stop / next key).
@@ -725,7 +727,10 @@ Concept: lm-mxl-stack `docs/audio-player.md` §4; decisions D333–D338.
   `{"player", "channel"}` (`Patch::Player`). A player strip has no tally and AFV does
   not act on it. Transport: load (cut, or crossfade by the player's load mode), play,
   pause, stop (in point), cue, fade, loop, unload; sample-exact at the next block, a
-  loop without a fade at the seam.
+  loop without a fade at the seam. The state shown (answers, `players` events) is the
+  one a command leads to (D343): a pause reads `paused` during its 10 ms fade; a cue
+  only moves the position (a playing player plays on, a paused one stays paused, a
+  stopped one stays stopped).
 - **Real time:** the DSP thread reads no file and allocates nothing: clips under 30 s
   are in RAM, longer ones play their first second (and the loop point's) from RAM and
   the rest from a ring one reader thread fills 2 s ahead; an empty ring is silence, an

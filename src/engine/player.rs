@@ -454,6 +454,16 @@ impl Voice {
         matches!(self.state, PlayState::Playing | PlayState::Fading)
     }
 
+    /// The state as the API shows it: the one the commands lead to. The
+    /// 10 ms fade into a pause is internal, so it already reads paused (D343).
+    fn shown_state(&self) -> PlayState {
+        if self.declick == -1 && self.playing() {
+            PlayState::Paused
+        } else {
+            self.state
+        }
+    }
+
     /// `old` stops sounding: kept as the outgoing clip of a fade, or returned.
     fn retire(&mut self, old: Box<Session>, len: u32, ret: &mut dyn FnMut(Box<Session>)) {
         if let Some(prev) = self.outgoing.take() {
@@ -744,7 +754,7 @@ impl PlayerBank {
         c.seq.fetch_add(1, Ordering::AcqRel);
         for (v, pc) in self.voices.iter_mut().zip(&c.players) {
             v.process(block, pc, ret);
-            pc.state.store(v.state as u8, Ordering::Relaxed);
+            pc.state.store(v.shown_state() as u8, Ordering::Relaxed);
             pc.session
                 .store(v.current.as_ref().map_or(0, |s| s.id), Ordering::Relaxed);
             if let Some(s) = v.current.as_ref() {
@@ -971,10 +981,12 @@ mod tests {
             r.block();
         }
         r.cmd(PlayerCommand::Pause { player: 0 });
-        // The 10 ms fade (480 samples = 5 blocks), then paused.
+        // The 10 ms fade (480 samples = 5 blocks), then paused; it reads
+        // paused from the first block on (D343).
         let mut tail = Vec::new();
         for _ in 0..6 {
             tail.extend(r.block().0);
+            assert_eq!(r.sample().state, PlayState::Paused);
         }
         assert_eq!(r.sample().state, PlayState::Paused);
         let at = r.sample().position;

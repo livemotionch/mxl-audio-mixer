@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.7.3-lm.4 (Livemotion fork, 2026-12-04)
+
+- Audio players, two fixes:
+  - **Lossy uploads lose the encoder's delay and padding** (D344). Before, ffmpeg's 4.000 s MP3 decoded to 193 536 samples with ~20 ms of near-silence first (M4A +1280 samples, Ogg Vorbis +832, Opus +648 for 2 s clips), so jingles started 13–32 ms late. Now: MP3 by its LAME/Xing tag (symphonia's gapless mode), M4A by the audio track's edit list or an `iTunSMPB` tag, Ogg Vorbis to the last granule position, Ogg Opus without the header's pre-skip and to the last granule position. A file without that information (raw ADTS `.aac`, an MP3 without a LAME tag) is kept whole. Clips already in the pool keep their delay; upload them again to remove it.
+  - **Transport answers and the `players` event show the state a command leads to** (D343). `POST /api/v1/players/{id}/pause` answers `"state": "paused"` at once (before: `playing` during its 10 ms fade). `cue` only moves the position: a stopped player stays `stopped` (before: `paused` away from the in point), a paused one stays `paused` (before: `stopped` at the in point), a playing one plays on. The `players` push after a command waits for the DSP thread like the answers (two blocks, at most 50 ms).
+- Tests: ffmpeg-made MP3, M4A, Vorbis and Opus fixtures (`tests/fixtures/gapless/`) decode to 1 s ±1 ms with no lead-in and in phase with the source; edit-list and `iTunSMPB` parsing; the API answers for pause and cue.
+
 ## 1.7.3-lm.3 (Livemotion fork, 2026-12-04)
 
 - Audio-follows-video (lm-mxl-stack `docs/audio-follows-video.md` §4, §5):
