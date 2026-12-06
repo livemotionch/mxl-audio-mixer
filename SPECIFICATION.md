@@ -400,8 +400,9 @@ rates other than 48 kHz, recording.
   "fader"}` right after the fader, `{"after": <node>}` after any block. A send, key,
   bus out or virtual output takes any of them; the flow view sets them by drag.
   Before 1.6 these were the same points (nothing ran after the fader).
-- **Meter:** a strip's meter reads after its fader and before its mute (A3), also
-  with nodes after the fader; a bus's reads its output. Since 1.7.0 (C7) a strip
+- **Meter:** a strip's meter reads after its fader and before its mute (A3) and
+  its audio-follows-video gain (D349, Livemotion fork), also with nodes after the
+  fader; a bus's reads its output. Since 1.7.0 (C7) a strip
   or bus can have its own `meter_tap`: any of its taps in its own width (not a mono
   strip's post-pan); one whose point is gone (a deleted node) reads at the default
   again (`Control::stage`).
@@ -572,7 +573,8 @@ across multichannel signals, parameter smoothing.
   band for multiband and dynamic EQ: `band_reduction_db`), a leveler's gain
   (`leveler_gain_db`). A
   strip's meter reads after its fader and before its mute, so a muted strip still
-  shows its level (drawn grey); a bus's reads its output; either can read at a
+  shows its level (drawn grey), and before its AFV gain (Livemotion fork, D349: a
+  closed AFV strip shows its level as if open; a panel draws it faded); a bus's reads its output; either can read at a
   `meter_tap` of its own instead (1.7.0, C7, §5.1).
 - **Loudness** per configurable signal (outputs, buses, any monitor point):
   momentary, short-term, integrated, Loudness Range, max true peak, per ITU-R BS.1770
@@ -706,7 +708,9 @@ The control room is a dedicated part of the engine and UI, not just another bus.
   (`afv_transition_ms`, 0–10 000 ms, in the show; `GET`/`PUT /api/v1/afv`) makes a fade a
   speed (the whole way 0 dB ↔ −∞, both ways) instead of the strips' fade times. A send
   from a strip chooses `afv: follow | ignore` (unset: post-fader follows, pre-fader does
-  not); monitoring (PFL, AFL, control room) never gets the AFV gain.
+  not); monitoring (PFL, AFL, control room) never gets the AFV gain, nor the strip's
+  meter (it reads before AFV, D349; logic Level/Above blocks hear the AFV gain at its
+  target).
 - A vision mixer may do AFV for its own programme audio. The mixer's AFV is for
   productions where the audio console owns the programme mix.
 

@@ -354,13 +354,20 @@ bus, which has no AFV. With AFV off on the strip it does nothing. Grouping strip
 `ignore` AFV sends into the group with `ignore`; moved sends that differ are refused
 (409, naming them).
 
-What else carries the AFV gain: the strip's meter after the fader (and a
-`meter_tap` after it; every tap after the fader, the pre/post EQ and dynamics
-ones of nodes there too), its outputs and direct outs picked up after the fader
+What else carries the AFV gain: every tap after the fader (the pre/post EQ and
+dynamics ones of nodes there too), its outputs and direct outs picked up after the fader
 (not a direct out before the trim, which reads the raw input),
 virtual outputs and keys from a tap after the fader, the VAD where it reads
 after the fader. Monitoring never: PFL, AFL and a control-room monitor of the
-strip hear it without AFV, so a closed mic can always be listened to. Nodes after
+strip hear it without AFV, so a closed mic can always be listened to. The strip's
+meter never either (1.7.3-lm.6, D349; before: after AFV): it reads after the
+fader and before AFV, also at a `meter_tap` after the fader, so a closed strip
+shows the level it would have open (the panel draws it faded while AFV is closed);
+its post-fader sends, and so the buses' meters, are still attenuated. The analyser
+on a tap after the fader shows what the tap carries (with AFV), loudness
+measurement (`loudness: true`) measures post-fader with AFV, and logic Level and
+Above blocks hear the AFV gain at its target (a strip closed at −∞ as silent, as a
+muted one). Nodes after
 the fader in the strip's chain run without it (the gain is applied where the
 signal is taken).
 
@@ -1225,9 +1232,10 @@ peak. The measurement runs from when it is switched on; it can be stopped, reset
 started again. It continues over changes of the mix; blocks the DSP thread missed
 count as silence.
 
-`GET /api/v1/meters` gives, per strip (after its fader, before its mute: a muted
-strip still reads its level, also in `true_peak_dbtp{signal}`; logic Level and
-Above blocks read a muted strip as silent) and bus (its output) and channel, or where
+`GET /api/v1/meters` gives, per strip (after its fader, before its mute and its
+AFV gain: a muted or AFV-closed strip still reads its level, also in
+`true_peak_dbtp{signal}`; logic Level and Above blocks read a muted strip as
+silent and an AFV strip with its AFV gain, D349) and bus (its output) and channel, or where
 the signal's `meter_tap` says (1.7.0, C7: one of its taps in its own width, not a mono
 strip's post-pan; a tap whose node is gone falls back to the default): sample peak
 (since the last 40 ms update), peak hold (until cleared), true peak (4×

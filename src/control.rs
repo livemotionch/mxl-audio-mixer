@@ -341,7 +341,9 @@ impl Control {
         for b in self.mix.logic_blocks() {
             let key = match &b.kind {
                 BlockKind::Level { signal } | BlockKind::Above { signal, .. } => {
-                    if let Some(db) = logic_level(&self.mix, signal, self.meters.peak_dbfs(signal))
+                    let afv = self.compiler.afv.get(signal).copied();
+                    if let Some(db) =
+                        logic_level(&self.mix, signal, self.meters.peak_dbfs(signal), afv)
                     {
                         level_db.insert(signal.clone(), db);
                     }
@@ -1854,16 +1856,28 @@ pub fn redact_url(url: &str) -> String {
 /// The level a logic Level or Above block reads: the signal's peak, but the
 /// floor for a silenced strip (its mute, a muted VCA, a mute group). A strip's
 /// meter reads before its mute (A3); the logic still hears a muted strip as
-/// silent, as before 1.5.0.
-fn logic_level(mix: &crate::mix::model::Mix, signal: &str, peak: Option<f64>) -> Option<f64> {
+/// silent, as before 1.5.0. Likewise a strip's meter reads before its AFV
+/// gain (D349); the logic hears that gain at its target position `afv`.
+fn logic_level(
+    mix: &crate::mix::model::Mix,
+    signal: &str,
+    peak: Option<f64>,
+    afv: Option<f32>,
+) -> Option<f64> {
     let silenced = mix
         .strip(signal)
         .is_some_and(|s| mix.silenced(signal, s.mute, &mix.vca_effects(), &mix.group_muted()));
     if silenced {
-        Some(crate::logic::FLOOR_DB)
-    } else {
-        peak
+        return Some(crate::logic::FLOOR_DB);
     }
+    // The strip's meter reads before its AFV gain (D349): the logic hears
+    // the AFV gain at its target (sin(p·π/2), D340), a closed one at −∞ as
+    // silent.
+    let gain = afv.map_or(1.0, |p| (f64::from(p) * std::f64::consts::FRAC_PI_2).sin());
+    if gain <= 0.0 {
+        return Some(crate::logic::FLOOR_DB);
+    }
+    peak.map(|db| (db + 20.0 * gain.log10()).max(crate::logic::FLOOR_DB))
 }
 
 /// Every output to publish: the virtual outputs first, so they take their
@@ -2125,10 +2139,10 @@ mod tests {
         let floor = crate::logic::FLOOR_DB;
         let mut m = Mix::default();
         m.strips.push(Strip::new("vox", Format::Mono));
-        assert_eq!(logic_level(&m, "vox", Some(-20.0)), Some(-20.0));
-        assert_eq!(logic_level(&m, "vox", None), None);
+        assert_eq!(logic_level(&m, "vox", Some(-20.0), None), Some(-20.0));
+        assert_eq!(logic_level(&m, "vox", None, None), None);
         m.strips[0].mute = true;
-        assert_eq!(logic_level(&m, "vox", Some(-20.0)), Some(floor));
+        assert_eq!(logic_level(&m, "vox", Some(-20.0), None), Some(floor));
         m.strips[0].mute = false;
         m.vcas.push(Vca {
             id: "talent".into(),
@@ -2139,7 +2153,7 @@ mod tests {
             colour: None,
             recall_safe: false,
         });
-        assert_eq!(logic_level(&m, "vox", Some(-20.0)), Some(floor));
+        assert_eq!(logic_level(&m, "vox", Some(-20.0), None), Some(floor));
         m.vcas[0].mute = false;
         m.mute_groups.push(MuteGroup {
             id: "g".into(),
@@ -2147,11 +2161,24 @@ mod tests {
             active: true,
             members: vec!["vox".into()],
         });
-        assert_eq!(logic_level(&m, "vox", Some(-20.0)), Some(floor));
+        assert_eq!(logic_level(&m, "vox", Some(-20.0), None), Some(floor));
         m.strips[0].mute_safe = true;
-        assert_eq!(logic_level(&m, "vox", Some(-20.0)), Some(-20.0));
+        assert_eq!(logic_level(&m, "vox", Some(-20.0), None), Some(-20.0));
         // A bus's meter is after its mute already.
-        assert_eq!(logic_level(&m, "main", Some(-30.0)), Some(-30.0));
+        assert_eq!(logic_level(&m, "main", Some(-30.0), None), Some(-30.0));
+        // The meter reads before AFV (D349): the logic hears its gain at the
+        // target position; closed at −∞ is silent, open is the meter.
+        assert_eq!(logic_level(&m, "vox", Some(-20.0), Some(1.0)), Some(-20.0));
+        assert_eq!(logic_level(&m, "vox", Some(-20.0), Some(0.0)), Some(floor));
+        let p = crate::mix::model::Afv {
+            enabled: true,
+            depth_db: crate::mix::model::Db(-15.0),
+            fade_in_ms: 0.0,
+            fade_out_ms: 0.0,
+        }
+        .closed_position();
+        let db = logic_level(&m, "vox", Some(-20.0), Some(p)).unwrap();
+        assert!((db + 35.0).abs() < 1e-3, "{db}");
     }
 
     #[test]
