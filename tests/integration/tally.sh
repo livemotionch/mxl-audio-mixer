@@ -101,13 +101,17 @@ swaps_after=$(curl -fsS "$WEB/metrics" | sed -n 's/^mxl_audio_mixer_plan_swaps_t
 # Off air with fade_out_ms 0 but a 1 s transition: still part-way open after 0.4 s.
 python3 "$SEND" udp 127.0.0.1 "$UDP" 2 3 0 0 "Kamera 3"
 sleep 0.4
-json "$WEB/api/v1/meters" "d['vox']['peak_dbfs'][0]" >/dev/null # the peak since now
+# The strip's meter reads before AFV (D349): the fade is read on main (vox hard left).
+json "$WEB/api/v1/meters" "d['main']['peak_dbfs'][0]" >/dev/null # the peak since now
 sleep 0.1
-mid=$(json "$WEB/api/v1/meters" "d['vox']['peak_dbfs'][0]")
+mid=$(json "$WEB/api/v1/meters" "d['main']['peak_dbfs'][0]")
 sleep 1.0
 probe 1 1:1:0 2:1:0
 python3 -c "exit(0 if -30 < $mid < -20.5 else 1)" || fail "fade out at the transition time: $mid dBFS after 0.5 s"
 pass "transition time 1 s (strip's fade_out_ms 0 ignored): $mid dBFS after 0.5 s (equal power: −23 dB), closed after 1.5 s"
+closed=$(json "$WEB/api/v1/meters" "d['vox']['peak_dbfs'][0]")
+python3 -c "exit(0 if abs($closed + 20) < 0.1 else 1)" || fail "closed vox's meter: $closed dBFS"
+pass "vox closed: its meter reads before AFV ($closed dBFS, D349)"
 api PUT /api/v1/afv '{"transition_ms": null}' >/dev/null
 [[ "$(api GET /api/v1/afv)" == '{"transition_ms":null}' ]] || fail "unset"
 pass "transition time unset again"
@@ -116,9 +120,9 @@ pass "transition time unset again"
 api PATCH /api/v1/strips/vox '{"afv": {"enabled": true, "depth_db": "-inf", "fade_in_ms": 1000, "fade_out_ms": 0}}' >/dev/null
 python3 "$SEND" udp 127.0.0.1 "$UDP" 2 3 1 0 "Kamera 3"
 sleep 0.4
-mid=$(json "$WEB/api/v1/meters" "d['vox']['peak_dbfs'][0]")
+mid=$(json "$WEB/api/v1/meters" "d['main']['peak_dbfs'][0]")
 sleep 0.8
-full=$(json "$WEB/api/v1/meters" "d['vox']['peak_dbfs'][0]")
+full=$(json "$WEB/api/v1/meters" "d['main']['peak_dbfs'][0]")
 python3 -c "exit(0 if -27 < $mid < -21 and abs($full + 20) < 0.1 else 1)" || fail "fade in: $mid dBFS after 0.4 s, $full after 1.2 s"
 pass "AFV fade in over 1 s (equal power, −24.6 dBFS at 0.4 s): $mid dBFS after 0.4 s, $full dBFS after 1.2 s"
 

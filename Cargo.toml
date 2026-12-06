@@ -1,6 +1,6 @@
 [package]
 name = "mxl-audio-mixer"
-version = "1.7.3-lm.5"
+version = "1.7.3-lm.6"
 edition = "2021"
 rust-version = "1.97"
 license = "MIT"

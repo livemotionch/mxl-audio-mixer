@@ -232,7 +232,7 @@ struct Taps {
     post: (Span, usize),
     pan: Span,
     /// Where the meter reads: a strip's after its fader and before its mute
-    /// (A3), a bus's its output.
+    /// (A3) and its AFV gain (D349), a bus's its output.
     meter: Span,
     /// Hash of the chain's structure: a change rewires the signal's outputs.
     chain: u64,
@@ -1258,8 +1258,9 @@ impl Compiler {
                     );
                     // Audio-follows-video (D342): the chain runs without it; the
                     // AFV gain (a position node, D340) is applied to what is
-                    // taken after the fader stage: the meter, the taps (sends
-                    // choose, D341), the direct outs there, a VAD there.
+                    // taken after the fader stage: the taps (sends choose,
+                    // D341), the direct outs there, a VAD there. Not the
+                    // strip's meter: it reads before AFV (D349).
                     // AFV does not act on a player strip (D333).
                     let afv_node =
                         (s.afv.is_some_and(|a| a.enabled) && !s.reads_player()).then(|| {
@@ -1338,7 +1339,7 @@ impl Compiler {
                         .into_iter()
                         .map(|(i, s, l)| (i, s, l + input_latency))
                         .collect();
-                    let (mut post, mut pan, mut meter) = (out.post, pan, out.meter);
+                    let (mut post, mut pan, meter) = (out.post, pan, out.meter);
                     let mut named = out.named;
                     let afv = match (afv_node, out.faded) {
                         (Some(node), Some((first, _))) => {
@@ -1377,7 +1378,7 @@ impl Compiler {
                             }
                             post.0 = with(&mut c, post.0);
                             pan = with(&mut c, pan);
-                            meter = with(&mut c, meter);
+                            // The meter stays before AFV (D349).
                             Some(dry)
                         }
                         _ => None,
@@ -1708,8 +1709,9 @@ impl Compiler {
             let (_, format) = mix.signal(id).expect("signal exists");
             let n = format.channels();
             let slot = c.b.meter(n);
-            // Its own meter point (C7, 1.7.0), in the signal's width.
-            let src = mix.meter_tap(id).map_or(t.meter, |tap| t.get(tap).0);
+            // Its own meter point (C7, 1.7.0), in the signal's width; a
+            // strip's without its AFV gain (D349).
+            let src = mix.meter_tap(id).map_or(t.meter, |tap| t.dry(tap).0);
             (id, "meter", mix.meter_tap(id)).hash(&mut c.structure);
             c.b.step(Step::Meter { src, slot });
             meters.push((id.clone(), slot, n));
@@ -3299,10 +3301,10 @@ mod tests {
     #[test]
     fn afv_per_send_follow_and_ignore() {
         let mut m = afv_mix();
-        // Unset: the post-fader send, the output and the meter follow; the
-        // pre-fader send and AFL do not.
+        // Unset: the post-fader send and the output follow; the pre-fader
+        // send, the strip's meter (D349) and AFL do not.
         let (pre, post, out, meter, afl) = afv_heard(&m, 0.0);
-        assert_eq!((pre, post, out, meter), (0.5, 0.0, 0.0, 0.0));
+        assert_eq!((pre, post, out, meter), (0.5, 0.0, 0.0, 0.5));
         let h = std::f32::consts::FRAC_1_SQRT_2;
         assert!(
             (afl - 0.5 * h).abs() < 1e-6,
@@ -3320,7 +3322,7 @@ mod tests {
         m.sends[0].afv = Some(SendAfv::Follow);
         m.sends[1].afv = Some(SendAfv::Ignore);
         let (pre, post, out, meter, _) = afv_heard(&m, 0.0);
-        assert_eq!((pre, post, out, meter), (0.0, 0.5, 0.0, 0.0));
+        assert_eq!((pre, post, out, meter), (0.0, 0.5, 0.0, 0.5));
         let (pre, post, _, _, _) = afv_heard(&m, 0.5);
         assert!((pre - 0.5 * h).abs() < 1e-6);
         assert_eq!(post, 0.5);
@@ -3341,6 +3343,50 @@ mod tests {
         m.sends[0].afv = Some(SendAfv::Follow);
         let (pre, post, out, meter, _) = afv_heard(&m, 0.0);
         assert_eq!((pre, post, out, meter), (0.5, 0.5, 0.5, 0.5));
+    }
+
+    /// A closed AFV strip's meter shows its level after the fader as if AFV
+    /// were open, while its post-fader send into a bus (and the bus's meter)
+    /// is attenuated (D349); also with a `meter_tap` after the fader, and a
+    /// mute still silences what the meter does not see (A3).
+    #[test]
+    fn afv_strip_meter_reads_before_the_afv_gain() {
+        let mut m = afv_mix();
+        m.strips[0].fader_db = Db(-6.0);
+        let level = 0.5 * Db(-6.0).gain() as f32;
+        let bus_meter = |m: &Mix, p: f32| {
+            let mut compiler = Compiler::default();
+            compiler.afv.insert("vox".into(), p);
+            let mut c = compiler.compile(m, 48, 0, &HashMap::new(), &HashMap::new());
+            let mut h = Heard::default();
+            c.plan
+                .process(0, &Inputs(vec![vec![vec![0.5; 48]]]), &mut h);
+            let slot = c.meters.iter().find(|(s, _, _)| s == "post").unwrap().1;
+            h.meter[&(slot as usize)]
+        };
+        // Closed at −∞: the send and the bus are silent, the meter is not.
+        let (pre, post, out, meter, _) = afv_heard(&m, 0.0);
+        assert!((meter - level).abs() < 1e-6, "strip meter: {meter}");
+        assert_eq!((pre, post, out), (0.5, 0.0, 0.0));
+        assert_eq!(bus_meter(&m, 0.0), 0.0);
+        // Closed at −20 dB: the send is 20 dB down, the meter is not.
+        m.strips[0].afv.as_mut().unwrap().depth_db = Db(-20.0);
+        let p = m.strips[0].afv.unwrap().closed_position();
+        let (_, post, _, meter, _) = afv_heard(&m, p);
+        assert!((meter - level).abs() < 1e-6, "strip meter: {meter}");
+        assert!((post - level * 0.1).abs() < 1e-5, "post-fader send: {post}");
+        assert!((bus_meter(&m, p) - level * 0.1).abs() < 1e-5);
+        // Open: the same level everywhere.
+        let (_, post, _, meter, _) = afv_heard(&m, 1.0);
+        assert!((meter - level).abs() < 1e-6 && (post - level).abs() < 1e-6);
+        // A meter tap after the fader reads before AFV too.
+        for tap in [Tap::PostFader, Tap::After("fader".into())] {
+            m.strips[0].chain = vec![node_of("fader", serde_json::json!({"type": "fader"}))];
+            m.strips[0].meter_tap = Some(tap.clone());
+            let (_, post, _, meter, _) = afv_heard(&m, 0.0);
+            assert!((meter - level).abs() < 1e-6, "{tap:?}: {meter}");
+            assert_eq!(post, 0.0, "{tap:?}");
+        }
     }
 
     fn node_of(id: &str, kind: serde_json::Value) -> Proc {
