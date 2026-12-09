@@ -1,6 +1,8 @@
 # Changelog
 
-## 1.7.3-lm.7 (Livemotion fork, 2026-12-09)
+## 1.7.3-lm.8 (Livemotion fork, 2026-12-09)
+
+The tag v1.7.3-lm.7 has no image (web/package.json was not raised); lm.8 is the same change.
 
 - Automatic input delay: **a writer that commits ahead of time no longer counts as late** (D350). The arrival lag of the blocks between two commits was counted from 0 up, one block more each, also when the head was ahead of the block's end; it now starts from how far ahead the head was (a negative lag), so only blocks the head really trails count. An NDI input writes 20 ms (in bursts 40 ms) of audio about 50 ms before it is due: 1.7.3-lm.6 measured up to 38 ms lag and delayed it by 37 ms; now 0 and the minimum delay. Writers that commit late (players, browser sources) measure as before.
 
