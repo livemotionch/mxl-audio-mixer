@@ -226,7 +226,8 @@ rates other than 48 kHz, recording.
   - **`auto` is the default for `input_extra_delay`.** The mixer measures each input's
     **arrival lag**: how far the flow's head index trails the end of each read block
     (every block, also those without a commit: a writer that commits in batches is
-    furthest behind just before its next commit), as a distribution, with the 99.9th
+    furthest behind just before its next commit; one that commits ahead of time is
+    late only once the blocks have caught up with its head, D350), as a distribution, with the 99.9th
     percentile over a sliding window. A block is late exactly when its lag exceeds the
     read offset plus the extra delay. 1.6.0 (D-347, D310): the delay covers the **worst
     lag of the last minutes** (`MIXER_INPUT_DELAY_WINDOW_S`, 5 min) plus a margin
