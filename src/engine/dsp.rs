@@ -221,8 +221,9 @@ impl OutputSink for Outputs<'_> {
 /// real time counts.
 struct ArrivalTracker {
     last_head: Option<u64>,
-    /// Lag of the first block without a commit, and how many there are.
-    first_waiting: u32,
+    /// Lag of the first block without a commit (negative: the head was ahead
+    /// of the block's end), and how many there are.
+    first_waiting: i64,
     waiting: u32,
     window: u32,
     block: u32,
@@ -293,7 +294,11 @@ impl ArrivalTracker {
 
     /// The block ending at index `end` reads a flow whose head index is `head`.
     fn observe(&mut self, head: u64, end: u64, mut push: impl FnMut(u32)) {
-        let lag = end.saturating_sub(head).min(u64::from(u32::MAX)) as u32;
+        // Signed: a writer that commits ahead of time (a batch stamped later
+        // than it arrives) is `-signed` samples early, and the blocks without a
+        // commit after it eat that up before they are late.
+        let signed = end as i64 - head as i64;
+        let lag = signed.clamp(0, i64::from(u32::MAX)) as u32;
         let Some(last) = self.last_head else {
             self.last_head = Some(head);
             return;
@@ -334,7 +339,8 @@ impl ArrivalTracker {
             }
             if !self.stalled {
                 for k in 0..self.waiting {
-                    push(self.first_waiting.saturating_add(k * self.block));
+                    let l = self.first_waiting + i64::from(k) * i64::from(self.block);
+                    push(l.clamp(0, i64::from(u32::MAX)) as u32);
                 }
             }
             self.waiting = 0;
@@ -343,7 +349,7 @@ impl ArrivalTracker {
             push(lag);
         } else if !self.stalled {
             if self.waiting == 0 {
-                self.first_waiting = lag;
+                self.first_waiting = signed;
             }
             if self.waiting < self.window {
                 self.waiting += 1;
@@ -1142,6 +1148,35 @@ mod tests {
             "{late} of {} blocks need more than 2 ms",
             l.len()
         );
+    }
+
+    /// Lags of 2 ms blocks reading a writer that commits `batch` samples at
+    /// once, `at` samples after the batch's first sample is due (negative:
+    /// before).
+    fn batch_lags(batch: i64, at: i64, blocks: i64) -> Vec<u32> {
+        let mut t = ArrivalTracker::new(76, 96);
+        let mut out = Vec::new();
+        for n in 0..=blocks {
+            let end = 1_000_000 + n * 96;
+            let head = ((end - at).div_euclid(batch) + 1) * batch;
+            t.observe(head as u64, end as u64, |l| out.push(l));
+        }
+        out
+    }
+
+    #[test]
+    fn arrival_lag_of_a_batched_writer_ahead_of_time() {
+        // An NDI input: 40 ms of audio (two 20 ms frames in one burst) written
+        // 30 ms before its first sample is due, so the head is always ahead of
+        // the block. 1.7.3-lm.6 counted the blocks between bursts from a lag of
+        // 0 up and saw up to 38 ms.
+        let l = batch_lags(1920, -1440, 1300);
+        assert!(l.len() >= 1000, "{} lags", l.len());
+        assert!(l.iter().all(|&x| x == 0), "{:?}", l.iter().max());
+        // Written 30 ms after its first sample is due: up to 30 ms late.
+        let l = batch_lags(1920, 1440, 1300);
+        let max = *l.iter().max().unwrap();
+        assert!((1300..=1440).contains(&max), "max {max}");
     }
 
     #[test]

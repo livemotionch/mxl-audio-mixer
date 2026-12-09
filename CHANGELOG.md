@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.7.3-lm.7 (Livemotion fork, 2026-12-09)
+
+- Automatic input delay: **a writer that commits ahead of time no longer counts as late** (D350). The arrival lag of the blocks between two commits was counted from 0 up, one block more each, also when the head was ahead of the block's end; it now starts from how far ahead the head was (a negative lag), so only blocks the head really trails count. An NDI input writes 20 ms (in bursts 40 ms) of audio about 50 ms before it is due: 1.7.3-lm.6 measured up to 38 ms lag and delayed it by 37 ms; now 0 and the minimum delay. Writers that commit late (players, browser sources) measure as before.
+
 ## 1.7.3-lm.6 (Livemotion fork, 2026-12-06)
 
 - Audio-follows-video: **a strip's meter reads before the AFV gain** (D349; before: after it, D342). It still reads after the fader and before the mute, so a closed AFV strip shows the level it would have open (the panel draws it faded while AFV is closed); also a `meter_tap` after the fader. Its post-fader sends, outputs, direct outs and VAD after the fader keep the AFV gain, so the buses' meters still show it. The analyser on a tap after the fader shows what the tap carries (with AFV); `loudness` measures with AFV as before. Logic Level and Above blocks hear the strip with its AFV gain at the target (closed at −∞: silent, as a muted strip), so they read as before once a fade is done. `true_peak_dbtp{signal}` and the remote link's peaks follow the meter.
