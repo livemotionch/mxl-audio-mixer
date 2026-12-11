@@ -32,7 +32,8 @@ current so that work can resume after an interruption.
 | 1.7.3-lm.4 (Livemotion fork) audio players: the state a command leads to in the answers and events (D343); lossy clips without the encoder's delay and padding (D344) | done, tag `v1.7.3-lm.4`, image `ghcr.io/livemotionch/mxl-audio-mixer:1.7.3-lm.4` |
 | 1.7.3-lm.6 (Livemotion fork) AFV: a strip's meter reads before the AFV gain (D349) | done, tag `v1.7.3-lm.6`, image `ghcr.io/livemotionch/mxl-audio-mixer:1.7.3-lm.6` |
 | 1.7.3-lm.8 (Livemotion fork) arrival lag of a writer that commits ahead of time (D350) | done, tag `v1.7.3-lm.8`, image `ghcr.io/livemotionch/mxl-audio-mixer:1.7.3-lm.8` |
-| 1.7.3-lm.9 (Livemotion fork) updates without interruption: a standby takes over a running mixer's state and flows at a DSP block (D351) | done on branch `handover` |
+| 1.7.3-lm.9 (Livemotion fork) updates without interruption: a standby takes over a running mixer's state and flows at a DSP block (D351) | done, tag `v1.7.3-lm.9` |
+| 1.7.3-lm.10 (Livemotion fork) mxl-handover v0.3.0: the start-up check by the library's presence lock | done on branch `handover-0.3` |
 | M10 performance | measured at every release (the §16 load); linear-phase crossovers (X3) open |
 
 ## Resume

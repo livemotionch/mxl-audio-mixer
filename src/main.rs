@@ -178,6 +178,14 @@ async fn run(mut config: Config) -> ExitCode {
     if let Err(e) = state::check_state_dir(&config.state_dir) {
         return fail(EX_CONFIG, e);
     }
+    // An update without interruption (mxl-handover), first thing: a standby
+    // only while another mixer runs here (before this one opens any flow);
+    // the presence lock is held for the whole run.
+    let (handover, _presence) =
+        mxl_audio_mixer::handover::start(&config.output_domain_dir, &config.state_dir);
+    let handover = Arc::new(handover);
+    mxl_audio_mixer::state::set_handover(handover.clone());
+    let standby = handover.is_standby();
     let api = match mxlio::load() {
         Ok(api) => api,
         Err(e) => return fail(EX_UNAVAILABLE, e),
@@ -213,24 +221,6 @@ async fn run(mut config: Config) -> ExitCode {
             )
         }
     };
-    // An update without interruption (mxl-handover): a standby only while
-    // another mixer runs on these flows (before this one opens them).
-    let handover = Arc::new(mxl_audio_mixer::handover::at_start(
-        &config.output_domain_dir,
-        &config.state_dir,
-    ));
-    mxl_audio_mixer::state::set_handover(handover.clone());
-    let standby = handover.is_standby();
-    let _presence = match mxl_audio_mixer::handover::Presence::take(&config.state_dir) {
-        Ok(p) => Some(p),
-        Err(e) => {
-            tracing::warn!(
-                "MIXER_STATE_DIR: no presence lock ({e}); a standby may not see this mixer"
-            );
-            None
-        }
-    };
-
     // G2: a domain with another id was there before; it is not ours to remove.
     let cleanup_on_exit = config.cleanup_on_exit && !foreign;
     if config.cleanup_on_exit && foreign {

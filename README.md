@@ -527,8 +527,9 @@ below it, the new one from it on.
   player fades, crossfades or has a command under way, or a clip without a
   loop ends within 3 s (its end action would run in both).
 - A standby with no other mixer on its flows or state directory (a flow
-  written by another process, or `MIXER_STATE_DIR/running.lock` held by one)
-  starts active. A mixer that handed over leaves the state files, the output
+  written by another process, or mxl-handover's presence lock
+  `MIXER_STATE_DIR/.mxl-handover.lock` held by one, which every mixer holds
+  for its whole run) starts active. A mixer that handed over leaves the state files, the output
   domain and the TSL lamps to the new one when it stops, and deregisters from
   NMOS; the new one registers on `POST /api/v1/handover/register`.
 

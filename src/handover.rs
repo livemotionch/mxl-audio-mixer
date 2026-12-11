@@ -177,87 +177,67 @@ fn show_warnings(answer: &Value) -> Vec<String> {
     out
 }
 
-/// The lock every running mixer holds (shared) on `running.lock` in its
-/// state directory: a standby sees another mixer by it even when that one
-/// publishes no output.
-pub struct Presence(#[allow(dead_code)] std::fs::File);
-
-impl Presence {
-    /// Take the shared lock (kept until the process ends).
-    pub fn take(state_dir: &Path) -> std::io::Result<Self> {
-        use std::os::unix::io::AsRawFd;
-        let f = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(state_dir.join(PRESENCE))?;
-        // SAFETY: a lock on our own descriptor, given up when it closes.
-        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0 {
-            return Err(std::io::Error::last_os_error());
+/// What this mixer starts as, and its presence (mxl-handover's lock on
+/// `MIXER_STATE_DIR/.mxl-handover.lock`; keep it for the whole run). Call it
+/// first thing, before any flow is opened: a standby when `LM_HANDOVER=standby`
+/// and another mixer runs here (it holds the presence lock, or writes any
+/// flow in the output domain), else active (logged when standby was asked:
+/// after a reboot, or when the other one is gone).
+pub fn start(
+    domain: &Path,
+    state_dir: &Path,
+) -> (mxl_handover::Handover, Option<mxl_handover::Presence>) {
+    let asked = std::env::var(mxl_handover::ENV).is_ok_and(|v| v == "standby");
+    let (handover, presence) = match mxl_handover::Handover::start(state_dir, domain) {
+        Ok((h, p)) => (h, Some(p)),
+        Err(e) => {
+            tracing::warn!(
+                "MIXER_STATE_DIR: no presence lock ({e}); a standby may not see this mixer"
+            );
+            let h = mxl_handover::Handover::active();
+            (
+                standby_if(
+                    asked,
+                    mxl_handover::any_writer(domain),
+                    h,
+                    "writes these flows",
+                ),
+                None,
+            )
         }
-        Ok(Self(f))
-    }
+    };
+    let lm9 = standby_if(
+        asked,
+        lm9_present(state_dir),
+        handover,
+        "holds running.lock (1.7.3-lm.9)",
+    );
+    (lm9, presence)
 }
 
-const PRESENCE: &str = "running.lock";
+/// A standby after all when asked and another mixer was seen another way.
+fn standby_if(
+    asked: bool,
+    other: bool,
+    h: mxl_handover::Handover,
+    how: &str,
+) -> mxl_handover::Handover {
+    if asked && other && !h.is_standby() {
+        tracing::info!("standby: another mixer {how}; taking over from it when told to");
+        return mxl_handover::Handover::standby();
+    }
+    h
+}
 
-/// Another process holds the shared lock on `running.lock` in `state_dir`.
-fn other_present(state_dir: &Path) -> bool {
+/// A 1.7.3-lm.9 mixer runs here: it holds its own presence lock (shared, on
+/// `running.lock`), not the crate's, and may write no output flow.
+fn lm9_present(state_dir: &Path) -> bool {
     use std::os::unix::io::AsRawFd;
-    let Ok(f) = std::fs::File::open(state_dir.join(PRESENCE)) else {
+    let Ok(f) = std::fs::File::open(state_dir.join("running.lock")) else {
         return false;
     };
     // SAFETY: a lock on our own descriptor, given up when it closes.
     unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) != 0 }
-}
-
-/// An output flow of `domain` another process writes (libmxl writers hold a
-/// shared lock on a flow's `data` file), if any.
-fn other_writer(domain: &Path) -> Option<uuid::Uuid> {
-    std::fs::read_dir(domain)
-        .ok()?
-        .flatten()
-        .filter_map(|e| {
-            e.file_name()
-                .to_str()?
-                .strip_suffix(".mxl-flow")?
-                .parse::<uuid::Uuid>()
-                .ok()
-        })
-        .find(|flow| mxl_handover::other_writer(domain, *flow))
-}
-
-/// What this mixer starts as, before it opens its output flows and takes
-/// its presence lock: a standby when `LM_HANDOVER=standby` and another mixer
-/// runs on the same output domain or state directory (it writes an output
-/// flow, or holds the presence lock); else active (logged when standby was
-/// asked: after a reboot, or when the other one is gone).
-pub fn at_start(domain: &Path, state_dir: &Path) -> mxl_handover::Handover {
-    let asked = std::env::var(mxl_handover::ENV).is_ok_and(|v| v == "standby");
-    decide(asked, other_writer(domain), other_present(state_dir))
-}
-
-fn decide(asked: bool, writer: Option<uuid::Uuid>, present: bool) -> mxl_handover::Handover {
-    if !asked {
-        return mxl_handover::Handover::active();
-    }
-    match (writer, present) {
-        (None, false) => {
-            tracing::warn!(
-                "{}=standby, but no other mixer runs on these flows: starting active",
-                mxl_handover::ENV
-            );
-            mxl_handover::Handover::active()
-        }
-        (flow, _) => {
-            tracing::info!(
-                "standby: taking over from the mixer that runs here (flow {}) when told to",
-                flow.map_or("none".to_string(), |f| f.to_string())
-            );
-            mxl_handover::Handover::standby()
-        }
-    }
 }
 
 #[cfg(test)]
@@ -266,55 +246,35 @@ mod tests {
 
     #[test]
     fn standby_only_when_asked_and_another_mixer_runs() {
-        let f = Some(uuid::Uuid::new_v4());
-        assert!(!decide(false, f, true).is_standby());
-        assert!(
-            !decide(true, None, false).is_standby(),
-            "nobody to take over from"
-        );
-        assert!(decide(true, f, false).is_standby(), "another writer");
-        assert!(
-            decide(true, None, true).is_standby(),
-            "another mixer without outputs"
-        );
+        use mxl_handover::Handover;
+        assert!(!standby_if(false, true, Handover::active(), "").is_standby());
+        assert!(!standby_if(true, false, Handover::active(), "").is_standby());
+        assert!(standby_if(true, true, Handover::active(), "").is_standby());
+        assert!(standby_if(true, false, Handover::standby(), "").is_standby());
     }
 
     #[test]
-    fn the_presence_lock_is_seen_by_others_only() {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(!other_present(dir.path()), "no lock file");
-        let held = Presence::take(dir.path()).unwrap();
-        assert!(other_present(dir.path()));
-        // A second mixer takes it too (shared).
-        let second = Presence::take(dir.path()).unwrap();
-        drop(held);
-        assert!(other_present(dir.path()));
-        drop(second);
-        assert!(!other_present(dir.path()));
-    }
-
-    #[test]
-    fn a_flow_with_another_writer_is_found() {
+    fn an_lm9_mixer_is_seen_by_its_running_lock() {
         use std::os::unix::io::AsRawFd;
         let dir = tempfile::tempdir().unwrap();
-        let flow = uuid::Uuid::new_v4();
-        let fdir = dir.path().join(format!("{flow}.mxl-flow"));
-        std::fs::create_dir_all(&fdir).unwrap();
-        std::fs::write(fdir.join("data"), b"x").unwrap();
-        std::fs::write(dir.path().join("domain_def.json"), b"{}").unwrap();
-        assert_eq!(other_writer(dir.path()), None);
-        let f = std::fs::File::open(fdir.join("data")).unwrap();
+        assert!(!lm9_present(dir.path()), "no lock file");
+        // The crate's presence lock is another file.
+        let (_ours, _) = mxl_handover::Presence::claim(dir.path()).unwrap();
+        assert!(!lm9_present(dir.path()));
+        let f = std::fs::File::create(dir.path().join("running.lock")).unwrap();
         assert_eq!(
             unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) },
             0
         );
-        assert_eq!(other_writer(dir.path()), Some(flow));
+        assert!(lm9_present(dir.path()));
+        drop(f);
+        assert!(!lm9_present(dir.path()));
     }
 
     #[test]
     fn a_snapshot_round_trips() {
         let s = Snapshot {
-            version: "1.7.3-lm.9".into(),
+            version: "1.7.3-lm.10".into(),
             block_samples: 96,
             show: serde_json::json!({"version": 1}),
             live: Live {

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.7.3-lm.10 (Livemotion fork, 2026-12-11)
+
+- **The start-up check of an update without interruption is mxl-handover v0.3.0's** (`Handover::start`, `Presence`). Every mixer holds a shared lock on `MIXER_STATE_DIR/.mxl-handover.lock` for its whole run (taken first thing, before any flow is opened); a mixer started with `LM_HANDOVER=standby` is a standby when another process holds it or writes any flow in the output domain, else active. Replaces the mixer's own `running.lock` (same behaviour; the lock is now the library's, as in every MXL function). A running 1.7.3-lm.9 mixer, which holds only `running.lock`, is still seen. Why: on the dev VM a multiviewer whose check looked at one fixed flow started active next to the running one, registered the same NMOS node and, stopped, removed the running one's output domain.
+- `tests/integration/handover.py`: also a standby started next to a running mixer that writes no output flow (a standby by the presence lock alone). Build VM, 3 runs: every check passes; 672 000 samples per output each, 0 missing, 0 failed reads, 0 missed deadlines; 1.1 to 1.2 s from freeze to register. 449 unit tests (the crate's presence lock replaces the mixer's own tests; new: a 1.7.3-lm.9 mixer is seen by `running.lock`).
+
 ## 1.7.3-lm.9 (Livemotion fork, 2026-12-11)
 
 - **Updates without interruption** (lm-mxl-stack `docs/function-handover.md`, crate mxl-handover v0.2.0, D351). Started with `LM_HANDOVER=standby` next to a running mixer (same seed, output domain and state directory, ports of its own), a mixer is a standby: it opens the same output flows and reads its inputs, mixes every block but writes none, does not register in NMOS, writes no state file, sends no TSL or webhook, takes no remote link, and answers 503 to every change. `GET /api/v1/handover`, `POST /api/v1/handover/freeze|load|release|activate|register|abort`.

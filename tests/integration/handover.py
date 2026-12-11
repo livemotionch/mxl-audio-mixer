@@ -6,7 +6,9 @@ it was written at) into the published bus `main` and a looping player clip
 (a ramp of its own: every sample says its position in the clip) into the
 published bus `fx`. Mixer B starts as a standby on the same output domain,
 seed and state directory (as the orchestrator starts the new version), takes
-over A's state and A's flows at a block, and A stops. `mxl-mixer-probe
+over A's state and A's flows at a block, and A stops. Before: a standby
+alone starts active; a standby next to a mixer that writes no output flow
+is a standby (the presence lock). `mxl-mixer-probe
 --dump` reads both outputs over the whole handover; every sample is checked:
 
 - `main` carries the ramp at one constant index shift, exactly (what one
@@ -153,6 +155,23 @@ def main():
     phase = call("GET", api("b", "/handover"))[1]["phase"]
     check("a standby without another mixer starts active", phase in ("active", "activating"), phase)
     stop(lonely)
+    shutil.rmtree(f"{ROOT}/state")
+    shutil.rmtree(f"{ROOT}/mixer", ignore_errors=True)
+    os.makedirs(f"{ROOT}/state")
+
+    # A standby next to a running mixer that writes no output flow is a
+    # standby all the same: it sees it by the presence lock (mxl-handover 0.3).
+    quiet = mixer("a", env)
+    written = [f for f in os.listdir(f"{ROOT}/mixer") if f.endswith(".mxl-flow")] \
+        if os.path.isdir(f"{ROOT}/mixer") else []
+    check("the running mixer writes no output flow", not written, written)
+    check("it holds the presence lock file", os.path.exists(f"{ROOT}/state/.mxl-handover.lock"))
+    standby = mixer("b", env, {"LM_HANDOVER": "standby"})
+    st = call("GET", api("b", "/handover"))[1]
+    check("a standby next to a mixer without output flows is a standby",
+          st["phase"] == "standby" and not st["registered"], st)
+    stop(standby)
+    stop(quiet)
     shutil.rmtree(f"{ROOT}/state")
     shutil.rmtree(f"{ROOT}/mixer", ignore_errors=True)
     os.makedirs(f"{ROOT}/state")

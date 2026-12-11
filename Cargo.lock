@@ -1042,7 +1042,7 @@ dependencies = [
 
 [[package]]
 name = "mxl-audio-mixer"
-version = "1.7.3-lm.9"
+version = "1.7.3-lm.10"
 dependencies = [
  "axum",
  "futures-util",
@@ -1075,8 +1075,8 @@ dependencies = [
 
 [[package]]
 name = "mxl-handover"
-version = "0.2.0"
-source = "git+https://github.com/livemotionch/mxl-handover?tag=v0.2.0#2d8f357b91b8350eb9c3da7eecf0cefdaf449d0b"
+version = "0.3.0"
+source = "git+https://github.com/livemotionch/mxl-handover?tag=v0.3.0#9d4bfdbc621950245a91d81b268443d1f24d0e7f"
 dependencies = [
  "axum",
  "libc",
