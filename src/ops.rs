@@ -70,6 +70,7 @@ impl App {
 }
 
 pub fn router(app: App) -> Router {
+    let handover = app.control().handover.clone();
     Router::new()
         .route("/", get(ui))
         .route("/api/v1/events", get(crate::events::events))
@@ -98,9 +99,19 @@ pub fn router(app: App) -> Router {
         .merge(crate::vout_api::routes())
         .merge(crate::sources::routes())
         .merge(crate::player_api::routes::<App>(app.config.pool_mb << 20))
+        // Updates without interruption (`crate::handover`): its routes, and
+        // control refused (503) while a standby, frozen or handed over.
+        .merge(mxl_handover::router(
+            handover.clone(),
+            Arc::new(crate::handover::Mixer::new(app.clone())),
+        ))
         .layer(axum::middleware::from_fn_with_state(
             app.clone(),
             mix_revision,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            handover,
+            mxl_handover::guard,
         ))
         .with_state(app)
 }
@@ -264,21 +275,27 @@ async fn config(State(app): State<App>) -> Json<Value> {
 /// The show file (G10). There are no secrets in it; settings are listed for the
 /// record and are not applied on import (they come from the environment and file).
 async fn export(State(app): State<App>) -> Json<Value> {
-    let settings: serde_json::Map<String, Value> = app
-        .config
+    let show = show_json(&app.config, &app.control(), &app.node);
+    Json(show)
+}
+
+/// The show file (`GET /api/v1/config/export`): the settings, the inputs, the
+/// mix and the IS-05 connections. Also what a handover hands over.
+pub fn show_json(config: &Config, control: &Control, node: &mxl_nmos::Node) -> Value {
+    let settings: serde_json::Map<String, Value> = config
         .values
         .iter()
         .map(|(name, value, _)| (name.to_string(), json!(value)))
         .collect();
-    Json(json!({
+    json!({
         "format": "mxl-audio-mixer show",
         "version": 1,
         "application_version": VERSION,
         "settings": settings,
-        "inputs": app.control().inputs.configs(),
-        "mix": crate::mix::rollback::for_saving(&app.control().mix),
-        "connections": app.node.connections(),
-    }))
+        "inputs": control.inputs.configs(),
+        "mix": crate::mix::rollback::for_saving(&control.mix),
+        "connections": node.connections(),
+    })
 }
 
 #[derive(Deserialize)]
@@ -293,22 +310,37 @@ struct ShowFile {
 }
 
 async fn import(State(app): State<App>, body: axum::body::Bytes) -> Response {
+    let show = match serde_json::from_slice::<serde_json::Value>(&body) {
+        Ok(v) => v,
+        Err(e) => return error(StatusCode::BAD_REQUEST, format!("not a show file: {e}")),
+    };
+    match import_show(&app, show).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(r) => *r,
+    }
+}
+
+/// Take over a show file ([`show_json`]): the inputs, the mix and the IS-05
+/// connections. Answers what `POST /api/v1/config/import` answers.
+pub async fn import_show(app: &App, mut show: Value) -> Result<Value, Box<Response>> {
     // An export of 1.6 carries taps and outputs for 1.5.1 too: back to its own.
-    let show: ShowFile =
-        match serde_json::from_slice::<serde_json::Value>(&body).and_then(|mut v| {
-            if v.get("mix").is_some_and(|m| !m.is_null()) {
-                crate::mix::rollback::restore(&mut v["mix"]);
-            }
-            serde_json::from_value(v)
-        }) {
-            Ok(show) => show,
-            Err(e) => return error(StatusCode::BAD_REQUEST, format!("not a show file: {e}")),
-        };
+    if show.get("mix").is_some_and(|m| !m.is_null()) {
+        crate::mix::rollback::restore(&mut show["mix"]);
+    }
+    let show: ShowFile = match serde_json::from_value(show) {
+        Ok(show) => show,
+        Err(e) => {
+            return Err(Box::new(error(
+                StatusCode::BAD_REQUEST,
+                format!("not a show file: {e}"),
+            )))
+        }
+    };
     if show.version != 1 {
-        return error(
+        return Err(Box::new(error(
             StatusCode::BAD_REQUEST,
             format!("show file version {} is not supported", show.version),
-        );
+        )));
     }
     let mut show = show;
     // An older version's show in this one's model (a 1.5 surround panner node
@@ -324,7 +356,10 @@ async fn import(State(app): State<App>, body: axum::body::Bytes) -> Response {
     if let Some(mix) = &show.mix {
         let inputs = app.control().inputs.len();
         if let Err(e) = mix.validate(inputs, app.config.block_samples) {
-            return error(StatusCode::BAD_REQUEST, format!("mix: {e}"));
+            return Err(Box::new(error(
+                StatusCode::BAD_REQUEST,
+                format!("mix: {e}"),
+            )));
         }
     }
     let result = {
@@ -333,7 +368,7 @@ async fn import(State(app): State<App>, body: axum::body::Bytes) -> Response {
         c.inputs.replace_configs(&mut c.engine, &show.inputs)
     };
     if let Err(e) = result {
-        return error(StatusCode::BAD_REQUEST, e);
+        return Err(Box::new(error(StatusCode::BAD_REQUEST, e)));
     }
     for input in &show.inputs {
         let _ = crate::nmos::insert_input(&app.node, input);
@@ -346,25 +381,24 @@ async fn import(State(app): State<App>, body: axum::body::Bytes) -> Response {
                 tracing::warn!("show history before import: {e}");
             }
         }
-        match crate::api::apply(&app, crate::engine::FADE_SAMPLES, move |m| {
+        match crate::api::apply(app, crate::engine::FADE_SAMPLES, move |m| {
             *m = mix;
             Ok(())
         })
         .await
         {
             Ok(errors) => output_errors = errors,
-            Err(r) => return *r,
+            Err(r) => return Err(r),
         }
         app.control().flush_mix();
     }
     let failed = app.node.restore(show.connections).await;
-    Json(json!({
+    Ok(json!({
         "imported": true,
         "rejected_connections": failed.iter().map(|(_, key, reason)| json!({"key": key, "reason": reason})).collect::<Vec<_>>(),
         "output_errors": output_errors,
         "upgraded": upgraded,
     }))
-    .into_response()
 }
 
 fn input_index(app: &App, input: usize) -> Result<usize, Box<Response>> {

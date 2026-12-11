@@ -444,6 +444,9 @@ pub(super) fn run(
     // The fade-out takes FADE_SAMPLES; a few blocks more cover a full commit.
     let mut stop_blocks = (FADE_SAMPLES as usize / block + 2) as u32 * 4;
     let mut n = index_at(tai_ns()) / b + 1;
+    // The last block processed (the blocks between it and `n` were skipped).
+    let mut prev = n - 1;
+    let handover = config.handover.clone();
     counters.running.store(true, Ordering::SeqCst);
 
     loop {
@@ -471,6 +474,12 @@ pub(super) fn run(
         // still processed and written at its index; the block after it is
         // skipped and counted below (D311: 1.5 counted both, two per stall).
         record_wake_late(&counters, woke - deadline);
+        counters.block_index.store(n, Ordering::Relaxed);
+        // An update without interruption: whether this mixer writes this
+        // block (a standby and one that handed over only run it), and which
+        // of the skipped blocks it owned.
+        let writes = handover.writes(n);
+        let owned = owned_blocks(&handover, prev + 1, n);
 
         while let Ok(command) = commands.pop() {
             match command {
@@ -711,9 +720,16 @@ pub(super) fn run(
             let (delay, upcoming) = source_delays(&inputs, sources);
             let offset = u64::from(config.read_offset) + u64::from(delay) + u64::from(latency);
             let label = start.saturating_sub(offset);
+            oc.offset_samples.store(offset, Ordering::Relaxed);
             if o.next == 0 {
                 o.next = label;
                 o.offset = offset;
+            }
+            if !writes && o.filled > 0 {
+                // Staged in a block this mixer still wrote (the hand-over came
+                // later than that block's end): its samples go out now.
+                let end = o.next;
+                commit(o, end, oc);
             }
             if offset != o.offset {
                 // The index moved (an input's delay, a route, a look-ahead):
@@ -735,7 +751,26 @@ pub(super) fn run(
                 o.fading = 1;
             }
             if label > o.next {
-                fill_gap(o, label, oc);
+                // Skipped blocks (a missed deadline) get silence, from the
+                // mixer that owned them: a standby that takes over writes from
+                // its first block on, one that hands over up to its last.
+                match owned {
+                    Some((from, to)) => {
+                        let from = (from * b).saturating_sub(offset);
+                        if from > o.next && o.filled == 0 {
+                            o.next = from;
+                        }
+                        let to = (to * b).saturating_sub(offset).min(label);
+                        if to > o.next {
+                            fill_gap(o, to, oc);
+                        }
+                    }
+                    None if o.filled > 0 => {
+                        let end = o.next;
+                        commit(o, end, oc);
+                    }
+                    None => {}
+                }
                 o.next = label;
             }
             if o.filled > 0 && o.filled + block > o.commit {
@@ -804,13 +839,23 @@ pub(super) fn run(
             fade_output(o, block - skip);
             o.filled += block - skip;
             o.next = o.next.max(o.label + b);
+            if !writes {
+                // Drawn, faded and ramped like a written block, into nothing.
+                o.filled = 0;
+                continue;
+            }
             let oc = &counters.outputs[slot];
             oc.blocks.fetch_add(1, Ordering::Relaxed);
             counters.output_blocks.fetch_add(1, Ordering::Relaxed);
-            let last = stopping && o.gain <= 0.0;
+            // The last block before a hand-over commits what it staged: the
+            // other mixer's first commit starts right after it.
+            let last = (stopping && o.gain <= 0.0) || !handover.writes(n + 1);
             if o.filled > 0 && (o.filled >= o.commit || last) {
                 commit(o, o.next, oc);
             }
+        }
+        if writes {
+            handover.wrote(n);
         }
 
         let done = tai_ns();
@@ -824,6 +869,7 @@ pub(super) fn run(
                 .deadline_misses
                 .fetch_add(next - n - 1, Ordering::Relaxed);
         }
+        prev = n;
         n = next;
     }
     counters.running.store(false, Ordering::SeqCst);
@@ -853,6 +899,19 @@ pub(super) fn run(
     players.drain(&mut |s| {
         let _ = returned.push(Returned::Player(s));
     });
+}
+
+/// The blocks of `[first, last]` this mixer writes, as `[from, to)`, or
+/// `None`. They are one run: a mixer writes from a block on and up to one.
+fn owned_blocks(h: &mxl_handover::Handover, first: u64, last: u64) -> Option<(u64, u64)> {
+    let mut run = None;
+    for m in first..=last {
+        if h.writes(m) {
+            let from = run.map_or(m, |(f, _)| f);
+            run = Some((from, m + 1));
+        }
+    }
+    run
 }
 
 /// The largest extra delay among `sources` this block was read with, and the
@@ -1078,6 +1137,14 @@ mod tests {
         x.windows(2)
             .map(|w| (w[1] - w[0]).abs())
             .fold(0.0, f32::max)
+    }
+
+    #[test]
+    fn the_blocks_owned_are_one_run() {
+        let active = mxl_handover::Handover::active();
+        assert_eq!(super::owned_blocks(&active, 10, 12), Some((10, 13)));
+        let standby = mxl_handover::Handover::standby();
+        assert_eq!(super::owned_blocks(&standby, 10, 12), None);
     }
 
     #[test]

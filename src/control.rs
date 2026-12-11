@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -168,6 +169,23 @@ pub struct Control {
     pub link: crate::link::Takeover,
     /// The audio players and the pool (Livemotion fork, D333).
     pub players: crate::player::Players,
+    /// Updates without interruption (`crate::handover`): which blocks this
+    /// mixer writes, whether it is frozen.
+    pub handover: std::sync::Arc<mxl_handover::Handover>,
+    /// What a standby must match before it is ready to take over: set when
+    /// it loaded the running mixer's state.
+    handover_target: Option<HandoverTarget>,
+    /// An AFV fade runs until then (a handover waits for it).
+    afv_until: Option<Instant>,
+}
+
+/// What a standby must match before it takes over (`Control::handover_ready`).
+#[derive(Debug, Clone, Default)]
+pub struct HandoverTarget {
+    /// Per published output, the block clock minus its index (samples).
+    pub offsets: BTreeMap<String, u64>,
+    /// The inputs (index from 0) the running mixer read.
+    pub running: Vec<usize>,
 }
 
 impl Control {
@@ -242,6 +260,9 @@ impl Control {
                 &config.state_dir.join("pool"),
                 config.pool_mb << 20,
             ),
+            handover: std::sync::Arc::new(mxl_handover::Handover::active()),
+            handover_target: None,
+            afv_until: None,
         }
     }
 
@@ -447,7 +468,12 @@ impl Control {
                 continue;
             }
             match a.act {
-                Act::Webhook { url } => Self::post_webhook(url, a.graph, a.block),
+                // A standby's or a handed-over mixer's logic posts nothing:
+                // the mixer on air does.
+                Act::Webhook { url } if crate::state::owns_state() => {
+                    Self::post_webhook(url, a.graph, a.block)
+                }
+                Act::Webhook { .. } => {}
                 Act::Loudness { signal, action } => {
                     if let Err(e) = self.loudness.control(&signal, action.name()) {
                         tracing::warn!("logic {}: {e}", a.graph);
@@ -758,7 +784,20 @@ impl Control {
     /// The 100 ms tick: free what the DSP thread returned, run the inputs.
     pub fn tick(&mut self) {
         self.engine.collect();
+        // A standby, a frozen mixer and one that handed over keep their input
+        // delays (the outputs' index); a standby that took over keeps those
+        // it was given until it writes.
+        self.inputs.hold = self.handover.refuses_control().is_some();
         self.inputs.tick(&mut self.engine);
+        if self.handover.is_standby() && self.handover.is_loaded() {
+            let ready = self.handover_ready();
+            self.handover.set_ready(ready.is_ok());
+            if let Err(why) = ready {
+                tracing::debug!("handover: not ready: {why}");
+            }
+        } else if !self.handover.is_standby() {
+            self.handover_target = None;
+        }
         self.history.tick(&self.mix);
         if self.mix_save.take_due(Instant::now()) {
             if let Err(e) = self.write_mix() {
@@ -856,8 +895,11 @@ impl Control {
         let Some(l) = self.layout.get_mut(&node) else {
             return;
         };
-        match self.mix.afv_transition_ms {
-            Some(t) => self.engine.position(node, p, t * 48, true),
+        let ms = match self.mix.afv_transition_ms {
+            Some(t) => {
+                self.engine.position(node, p, t * 48, true);
+                f64::from(t)
+            }
             None => {
                 let ms = if p >= 1.0 {
                     a.fade_in_ms
@@ -866,9 +908,14 @@ impl Control {
                 };
                 self.engine
                     .position(node, p, (ms * 48.0).round() as u32, false);
+                ms
             }
-        }
+        };
         l.values = vec![p];
+        // At most this long (a fade from where it is is shorter); a handover
+        // waits until then.
+        let until = Instant::now() + Duration::from_secs_f64(ms.max(0.0) / 1000.0 + 0.05);
+        self.afv_until = Some(self.afv_until.map_or(until, |t| t.max(until)));
     }
 
     /// After a change of the mix: the AFV strips whose target moved (a depth
@@ -1675,6 +1722,140 @@ impl Control {
 
     pub fn is_bus(&self, id: &str) -> bool {
         self.mix.kind(id) == Some(Kind::Bus)
+    }
+
+    /// Why the mixer can't hand over now (something moves), or `None`: a
+    /// plan change waiting for its swap, an AFV fade, an input delay change,
+    /// a player's fade or command or a clip about to end.
+    pub fn handover_busy(&self) -> Option<String> {
+        if self.pending.is_some() || self.logic_swap_at.is_some() {
+            return Some("a change of the mix waits for its fade".into());
+        }
+        if self.afv_until.is_some_and(|t| Instant::now() < t) {
+            return Some("an audio-follows-video fade runs".into());
+        }
+        if self.inputs.moving() {
+            return Some("an input delay changes".into());
+        }
+        self.players.moving(&self.mix, &self.engine)
+    }
+
+    /// The running state beyond the show that a standby takes over
+    /// (`crate::handover::Snapshot`).
+    pub fn handover_live(&self) -> crate::handover::Live {
+        let (players_index, players) = self.players.live(&self.mix, &self.engine);
+        let running = self
+            .inputs
+            .status()
+            .iter()
+            .filter(|s| s.state == crate::inputs::State::Running)
+            .map(|s| s.input - 1)
+            .collect();
+        let offsets = self
+            .outputs
+            .slots()
+            .into_iter()
+            .map(|(signal, slot)| {
+                let c = &self.engine.counters.outputs[slot];
+                (signal, c.offset_samples.load(Ordering::Relaxed))
+            })
+            .collect();
+        crate::handover::Live {
+            delays: self.inputs.delays(),
+            running,
+            offsets,
+            afv: self
+                .compiler
+                .afv
+                .iter()
+                .map(|(k, v)| (k.clone(), *v))
+                .collect(),
+            solo: self.compiler.solo.clone(),
+            listen_back: self.compiler.listen_back.clone(),
+            tsl: self.tally.lamps(),
+            players_index,
+            players,
+        }
+    }
+
+    /// A standby before it takes the show over: the monitoring state the plan
+    /// is compiled with, the TSL lamps.
+    pub fn handover_prepare(&mut self, live: &crate::handover::Live) {
+        self.compiler.solo = live.solo.clone();
+        self.compiler.listen_back = live.listen_back.clone();
+        self.tally.restore(live.tsl.clone());
+        self.players.reread_pool(&self.mix);
+    }
+
+    /// A standby after it took the show over: the input delays, the AFV
+    /// positions (at once, where the running mixer has them), the players.
+    /// Answers what could not be taken over.
+    pub fn handover_restore(&mut self, live: &crate::handover::Live) -> Vec<String> {
+        self.inputs.pin_delays(&mut self.engine, &live.delays);
+        for (id, p) in &live.afv {
+            if !self.compiler.afv.contains_key(id) {
+                continue;
+            }
+            self.compiler.afv.insert(id.clone(), *p);
+            let Some(node) = self.compiler.node_id(&format!("strip/{id}/afv")) else {
+                continue;
+            };
+            if let Some(l) = self.layout.get_mut(&node) {
+                self.engine.position(node, *p, 0, false);
+                l.values = vec![*p];
+            }
+        }
+        let warnings = self.with_players(|c| {
+            c.players
+                .restore_live(c.mix, c.sink, live.players_index, &live.players)
+        });
+        self.handover_target = Some(HandoverTarget {
+            offsets: live.offsets.clone(),
+            running: live.running.clone(),
+        });
+        warnings
+    }
+
+    /// A loaded standby is ready to take over: every input the running mixer
+    /// read is read, the input delays are applied, the plan is swapped and
+    /// every output is written at the same index as the running mixer's.
+    pub fn handover_ready(&self) -> Result<(), String> {
+        let Some(t) = &self.handover_target else {
+            return Err("not loaded".into());
+        };
+        if !self.engine.counters.running.load(Ordering::Relaxed) {
+            return Err("the DSP thread does not run".into());
+        }
+        if self.pending.is_some() {
+            return Err("a plan change waits".into());
+        }
+        if self.inputs.moving() {
+            return Err("an input delay is not applied yet".into());
+        }
+        let status = self.inputs.status();
+        for &i in &t.running {
+            if status
+                .get(i)
+                .is_some_and(|s| s.state != crate::inputs::State::Running)
+            {
+                return Err(format!("input {} is not read yet", i + 1));
+            }
+        }
+        let slots = self.outputs.slots();
+        for (signal, offset) in &t.offsets {
+            let Some(slot) = slots.get(signal) else {
+                continue;
+            };
+            let have = self.engine.counters.outputs[*slot]
+                .offset_samples
+                .load(Ordering::Relaxed);
+            if have != *offset {
+                return Err(format!(
+                    "output {signal} is written {have} samples behind the block clock, the running mixer {offset}"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Stop the DSP thread (fading the outputs), then release readers and writers (G8).

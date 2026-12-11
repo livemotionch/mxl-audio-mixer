@@ -13,6 +13,14 @@
 //! look-ahead of its path. The samples leave at the same moment as before; only
 //! their index changed, so readers need a read offset of at least the output's
 //! write delay (`OutputCounters::write_delay_samples`).
+//!
+//! An update without interruption (mxl-handover, `crate::handover`): the
+//! blocks are the handover's grains. Block n is written only while
+//! `Handover::writes(n)`; a standby and a mixer that handed over run every
+//! block all the same (warm, the outputs' fades and ramps where the other
+//! mixer has them) and write nothing. The last block before the hand-over
+//! commits what it staged, the first one after it starts a commit of its own:
+//! the two mixers write the samples of an output end to end.
 
 mod dsp;
 pub mod meter;
@@ -220,6 +228,10 @@ pub struct OutputCounters {
     pub errors: AtomicU64,
     /// TAI time of the last commit minus the time of its last sample, in µs.
     pub commit_lag_us: AtomicU64,
+    /// The block clock minus the output's index, in samples (read offset,
+    /// its inputs' largest extra delay, its path's look-ahead): two mixers
+    /// that hand over must have the same.
+    pub offset_samples: AtomicU64,
     /// How far the output's head index can trail TAI now, in samples: the
     /// offset of its index from the block clock plus one commit and one block
     /// (the block in work). A reader needs at least this read offset.
@@ -229,6 +241,9 @@ pub struct OutputCounters {
 /// Counters of the DSP thread.
 pub struct EngineCounters {
     pub blocks: AtomicU64,
+    /// The block the DSP thread is at (block n covers samples [n·B, (n+1)·B)
+    /// of the TAI clock): the handover's grain index.
+    pub block_index: AtomicU64,
     pub deadline_misses: AtomicU64,
     pub block_time_buckets: [AtomicU64; BLOCK_BUCKETS_US.len() + 1],
     pub block_time_sum_ns: AtomicU64,
@@ -262,6 +277,7 @@ impl EngineCounters {
     fn new(inputs: usize) -> Self {
         Self {
             blocks: AtomicU64::new(0),
+            block_index: AtomicU64::new(0),
             deadline_misses: AtomicU64::new(0),
             block_time_buckets: Default::default(),
             block_time_sum_ns: AtomicU64::new(0),
@@ -301,6 +317,8 @@ pub struct EngineConfig {
     pub lag_window: u32,
     pub rt_priority: Option<i32>,
     pub cpu: Option<usize>,
+    /// Which blocks this mixer writes (an update without interruption).
+    pub handover: Arc<mxl_handover::Handover>,
 }
 
 /// The control side's handle on the engine.

@@ -487,6 +487,51 @@ full player UI is the Livemotion stack's audio-mixer UI service.
   beside `patch`). The pool is not part of the export. `GET /api/v1/status` has
   `players: {count, playing}` and `pool: {used_bytes, limit_bytes, clips}`.
 
+## Updates without interruption (Livemotion fork)
+
+The Livemotion stack moves a running mixer to another version without a
+missing sample (lm-mxl-stack `docs/function-handover.md`, crate
+[mxl-handover](https://github.com/livemotionch/mxl-handover)): the new version
+starts next to the running one with `LM_HANDOVER=standby` (the same
+`NMOS_SEED`, output domain and `MIXER_STATE_DIR`, ports of its own), opens the
+same output flows (MXL allows several writers on a flow), reads its inputs and
+mixes every block, but writes nothing, does not register in NMOS, does not
+write its state files, sends no TSL and no webhook, takes no remote link and
+answers 503 to every change. The orchestrator freezes the running mixer
+(`POST /api/v1/handover/freeze`), loads its state into the standby, waits until
+the standby is ready, and both switch at a block: the old one writes the blocks
+below it, the new one from it on.
+
+- **The grain is the DSP block** (`MIXER_BLOCK_SAMPLES`): block n covers the
+  samples [n·B, (n+1)·B) of the TAI clock, so both mixers number them alike;
+  `grain_rate` is 48000/B (500 a second with 96). Every output writes a block
+  at the same index in both (the block clock less the read offset, its inputs'
+  delays and its path's look-ahead). The last block of the old mixer commits
+  what it staged at once; the new one starts its commits with the next: an
+  output is written end to end, no sample twice, none left out. Both must have
+  the same block size (else the load is refused).
+- **The snapshot** is the show file of `GET /api/v1/config/export` (inputs,
+  mix, IS-05 connections) and what runs beyond it: every input's extra delay
+  (the automatic delay holds still while a handover runs, so the outputs' index
+  does not move), the AFV positions (taken over at once, not faded to), the
+  solos and listen-back, the TSL lamps, and the players at a sample clock (a
+  playing one plays on in the standby where the old one's is at each block,
+  loops included; a paused or stopped one waits at its position). The standby
+  reads the audio pool from disk again.
+- **Ready** once every input the old mixer read is read, the delays are
+  applied, the plan is swapped and every output's index matches the old
+  mixer's. The standby mixes every block meanwhile (fades, ramps and filters
+  where the old mixer has them), so its first written block is warm.
+- **Busy** (`freeze` answers 409, asked again) while a change of the mix is
+  applied or waits for its fade, an AFV fade runs, an input delay changes, a
+  player fades, crossfades or has a command under way, or a clip without a
+  loop ends within 3 s (its end action would run in both).
+- A standby with no other mixer on its flows or state directory (a flow
+  written by another process, or `MIXER_STATE_DIR/running.lock` held by one)
+  starts active. A mixer that handed over leaves the state files, the output
+  domain and the TSL lamps to the new one when it stops, and deregisters from
+  NMOS; the new one registers on `POST /api/v1/handover/register`.
+
 ## Listening in the browser
 
 Every monitor can be heard in the browser (§10.1, the preview contract of
@@ -1364,6 +1409,7 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | `GET /api/v1/config` | every setting: value, origin (`environment`, `file`, `default`), default, description |
 | `GET /api/v1/config/export` | the show file: settings (for the record), inputs, mix, active connections |
 | `POST /api/v1/config/import` | restores the inputs, the mix and the connections (through IS-05); settings are not applied |
+| `GET /api/v1/handover`, `POST /api/v1/handover/{freeze,load,release,activate,register,abort}` | updates without interruption (above; the contract in lm-mxl-stack `docs/function-handover.md`) |
 | `GET /api/v1/mix` | the whole mix |
 | `GET`, `PATCH /api/v1/mix/settings` | `{"pan_law_db": …, "mono_sum_db": …, "loudness_target_lufs": …, "loudness_tolerance_lu": …, "downmixes": …, "downmix_set": …}` (GET also shows the stored parametric `downmix`) |
 | `GET`, `POST /api/v1/strips` | list (with `patch_state`), create (`format` required) |
@@ -1550,7 +1596,8 @@ personal monitors), `tests/integration/n1.sh` (N-1 per participant and of a
 selection by correlation, a mix-minus following its bus without a plan swap, link
 and unlink sample-exact, a group), `tests/integration/vca.sh` (VCAs sample-exact: offsets,
 nesting, VCA mute, VCA PFL, a mute group with a mute-safe strip, a snapshot of the
-VCAs, a cycle refused, no plan swap), `tests/integration/talkback.sh` (talkback into an IFB bus
+VCAs, a cycle refused, no plan swap), `tests/integration/handover.py` (an update without interruption: two mixer processes on real MXL flows, every sample of a published bus and of a looping player's bus read across the handover: the input ramp at one index shift exactly, the clip played on one position per sample; standby, busy, freeze, register),
+`tests/integration/talkback.sh` (talkback into an IFB bus
 sample-exact: interrupt, priority, mix, the control room's talkback dim, a
 momentary talk that ends, listen-back, a strip on a talkback mic; a browser's
 microphone by WHIP from headless Chrome into an MXL output, with its latency),

@@ -213,6 +213,24 @@ async fn run(mut config: Config) -> ExitCode {
             )
         }
     };
+    // An update without interruption (mxl-handover): a standby only while
+    // another mixer runs on these flows (before this one opens them).
+    let handover = Arc::new(mxl_audio_mixer::handover::at_start(
+        &config.output_domain_dir,
+        &config.state_dir,
+    ));
+    mxl_audio_mixer::state::set_handover(handover.clone());
+    let standby = handover.is_standby();
+    let _presence = match mxl_audio_mixer::handover::Presence::take(&config.state_dir) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            tracing::warn!(
+                "MIXER_STATE_DIR: no presence lock ({e}); a standby may not see this mixer"
+            );
+            None
+        }
+    };
+
     // G2: a domain with another id was there before; it is not ours to remove.
     let cleanup_on_exit = config.cleanup_on_exit && !foreign;
     if config.cleanup_on_exit && foreign {
@@ -229,6 +247,7 @@ async fn run(mut config: Config) -> ExitCode {
         lag_window: config.read_offset_samples + config.input_delay_max_samples,
         rt_priority: config.rt_priority,
         cpu: timing::dsp_cpu(),
+        handover: handover.clone(),
     }) {
         Ok(e) => e,
         Err(e) => return abort(created, &config, EX_UNAVAILABLE, format!("DSP thread: {e}")),
@@ -278,6 +297,7 @@ async fn run(mut config: Config) -> ExitCode {
         }
     };
     let mut control = Control::new(engine, inputs, outputs, node.clone(), &config);
+    control.handover = handover.clone();
     // The mix of the last run, with its published outputs, before the IS-05
     // connections (of their senders) are restored.
     let mix_path = config.state_dir.join("mix.json");
@@ -307,7 +327,10 @@ async fn run(mut config: Config) -> ExitCode {
                 "the saved mix is not valid ({e}); moved to {} and starting with an empty mix",
                 bad.display()
             );
-            let _ = std::fs::rename(&mix_path, &bad);
+            // A standby's state directory is the running mixer's.
+            if !standby {
+                let _ = std::fs::rename(&mix_path, &bad);
+            }
             control
                 .stage(mxl_audio_mixer::mix::Mix::fresh(), 0)
                 .unwrap_or(Staged::Swap { wait: false })
@@ -331,7 +354,13 @@ async fn run(mut config: Config) -> ExitCode {
     if let Some(target) = config.tsl_out_target.clone() {
         let (tx, rx) = tokio::sync::watch::channel(Default::default());
         control.tsl_out = Some(tx);
-        mxl_audio_mixer::tally::spawn_sender(target.clone(), config.tsl_out_screen, rx);
+        // A standby sends no TSL until it writes: the running mixer does.
+        let (h, screen) = (handover.clone(), config.tsl_out_screen);
+        let sender = target.clone();
+        tokio::spawn(async move {
+            when_writing(&h).await;
+            mxl_audio_mixer::tally::spawn_sender(sender, screen, rx);
+        });
         tracing::info!(
             "TSL UMD 5.0 output to udp {target}, screen {}",
             config.tsl_out_screen
@@ -485,7 +514,12 @@ async fn run(mut config: Config) -> ExitCode {
     if config.link_role == mxl_audio_mixer::config::LinkRole::Master {
         for url in config.link_peers.clone() {
             let app = app.clone();
-            tokio::spawn(async move { mxl_audio_mixer::link::master(app, url).await });
+            // A standby takes the link to its peers once it writes.
+            let h = handover.clone();
+            tokio::spawn(async move {
+                when_writing(&h).await;
+                mxl_audio_mixer::link::master(app, url).await
+            });
         }
     }
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -511,7 +545,11 @@ async fn run(mut config: Config) -> ExitCode {
         stop_rx.clone(),
     ));
     tokio::spawn(preview_task(app_for_preview, stop_rx.clone()));
-    node.start_registration();
+    // A standby registers when the orchestrator says so (`POST
+    // /api/v1/handover/register`): its NMOS ids are the running mixer's.
+    if !standby {
+        node.start_registration();
+    }
     tracing::info!(
         "web on {web_addr}, NMOS node {} on {}:{}",
         node.node_id(),
@@ -523,22 +561,32 @@ async fn run(mut config: Config) -> ExitCode {
     tracing::info!("shutting down");
     let deadline = config.shutdown_timeout;
     let sequence = async {
-        // The logic's TSL lamps go off (D174).
+        // The logic's TSL lamps go off (D174); not those of a standby or a
+        // mixer that handed over: they are the other mixer's.
+        let owns = handover.owns_state();
+        if !owns {
+            tracing::info!(
+                "handover: leaving the state, the flows and the TSL lamps to the other mixer"
+            );
+        }
         let lit = control.lock().unwrap_or_else(|e| e.into_inner()).tsl_off();
-        if let Some(target) = &config.tsl_out_target {
+        if let (Some(target), true) = (&config.tsl_out_target, owns) {
             mxl_audio_mixer::tally::send_off(target, config.tsl_out_screen, &lit).await;
         }
         // G8 1: fade the outputs, stop media and release the MXL readers and writers.
         tokio::task::block_in_place(|| control.lock().unwrap_or_else(|e| e.into_inner()).stop());
-        // G8 2: deregister every NMOS resource, the Node last.
-        node.shutdown(
-            deadline
-                .saturating_sub(Duration::from_secs(1))
-                .max(Duration::from_secs(1)),
-        )
-        .await;
-        // G8 3: remove the own output domain.
-        if cleanup_on_exit {
+        // G8 2: deregister every NMOS resource, the Node last. A standby never
+        // registered: the node's ids are the running mixer's.
+        if handover.is_registered() {
+            node.shutdown(
+                deadline
+                    .saturating_sub(Duration::from_secs(1))
+                    .max(Duration::from_secs(1)),
+            )
+            .await;
+        }
+        // G8 3: remove the own output domain (not the other mixer's flows).
+        if cleanup_on_exit && owns {
             match domain::remove_output_domain(&config.output_domain_dir, &config.scan_path) {
                 Ok(()) => tracing::info!(
                     "removed output domain {}",
@@ -584,6 +632,13 @@ async fn run(mut config: Config) -> ExitCode {
         ExitCode::from(EX_TERM)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// Until this mixer writes (at once unless a standby).
+async fn when_writing(h: &mxl_handover::Handover) {
+    while h.is_standby() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 }
 

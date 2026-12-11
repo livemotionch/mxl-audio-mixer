@@ -3,9 +3,33 @@
 
 use std::path::Path;
 
+/// An update without interruption (`crate::handover`): set once at the start.
+/// A standby's state files are the running mixer's, and those of a mixer that
+/// handed over are the new one's: neither writes them.
+static HANDOVER: std::sync::OnceLock<std::sync::Arc<mxl_handover::Handover>> =
+    std::sync::OnceLock::new();
+
+/// This process's handover state (once, at the start).
+pub fn set_handover(h: std::sync::Arc<mxl_handover::Handover>) {
+    let _ = HANDOVER.set(h);
+}
+
+/// Whether this process keeps the state files (true without a handover).
+pub fn owns_state() -> bool {
+    HANDOVER.get().is_none_or(|h| h.owns_state())
+}
+
 /// Write `bytes` to `path` through a temporary file, so a crash never leaves a
-/// half-written file.
+/// half-written file. Nothing is written while another mixer owns the state
+/// ([`owns_state`]).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if !owns_state() {
+        tracing::debug!(
+            "{} not written: the state is the other mixer's",
+            path.display()
+        );
+        return Ok(());
+    }
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     }

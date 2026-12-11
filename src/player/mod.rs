@@ -25,6 +25,27 @@ use pool::{EndAction, Pool, PoolError};
 /// The shortest `fade` (10 ms).
 pub const MIN_FADE_MS: f64 = 10.0;
 
+/// A clip without a loop that ends sooner than this keeps a handover waiting:
+/// its end action (`next`) would run in both mixers.
+pub const HANDOVER_END_MARGIN: u64 = 3 * 48_000;
+
+/// One player as an update without interruption hands it over (`crate::handover`).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Live {
+    pub clip: Option<String>,
+    pub state: PlayState,
+    /// At the sample clock of the snapshot (a block's start).
+    pub position: u64,
+    /// Looped at least once (no fade in again).
+    #[serde(default)]
+    pub wrapped: bool,
+    #[serde(rename = "loop")]
+    pub looping: bool,
+    /// The cart key it was played from (its end action `next`).
+    #[serde(default)]
+    pub from_cart: Option<(String, usize)>,
+}
+
 /// Where player commands go and the players' state comes from: the engine,
 /// or a test's player bank.
 pub trait Sink {
@@ -672,6 +693,118 @@ impl Players {
             .map(|slot| self.player_json(mix, slot, &samples[slot]))
             .collect();
         (index, json!({"players": list}))
+    }
+
+    /// Why the players can't be handed over now (a command under way, a fade,
+    /// a clip about to end), or `None`.
+    pub fn moving(&self, mix: &Mix, sink: &dyn Sink) -> Option<String> {
+        let (_, samples) = sink.sample();
+        for (slot, p) in mix.players.iter().enumerate() {
+            let (rt, s) = (&self.rt[slot], &samples[slot]);
+            if rt.clip.is_none() {
+                continue;
+            }
+            if s.session != rt.session {
+                return Some(format!("player {}: a command is under way", p.id));
+            }
+            if s.moving {
+                return Some(format!("player {} fades", p.id));
+            }
+            let looping = rt.looping.load(Ordering::Relaxed);
+            let out = rt
+                .clip
+                .as_deref()
+                .and_then(|c| self.pool.get(c))
+                .map_or(0, |c| c.out_samples);
+            if s.state == PlayState::Playing
+                && !looping
+                && out.saturating_sub(s.position) < HANDOVER_END_MARGIN
+            {
+                return Some(format!("player {} ends in less than 3 s", p.id));
+            }
+        }
+        None
+    }
+
+    /// Every player of `mix` as handed over, and the sample clock its
+    /// position applies at.
+    pub fn live(&self, mix: &Mix, sink: &dyn Sink) -> (u64, Vec<Live>) {
+        let (index, samples) = sink.sample();
+        let live = (0..mix.players.len())
+            .map(|slot| {
+                let (rt, s) = (&self.rt[slot], &samples[slot]);
+                let state = if rt.clip.is_none() {
+                    PlayState::Empty
+                } else {
+                    s.state
+                };
+                Live {
+                    clip: rt.clip.clone(),
+                    state,
+                    position: s.position,
+                    wrapped: s.wrapped,
+                    looping: rt.looping.load(Ordering::Relaxed),
+                    from_cart: rt.from_cart.clone(),
+                }
+            })
+            .collect();
+        (index, live)
+    }
+
+    /// Take over another mixer's players (`live` at sample clock `index`): a
+    /// playing one plays on where that mixer's is at each block, a paused or
+    /// stopped one waits at its position. Answers what could not be taken.
+    pub fn restore_live(
+        &mut self,
+        mix: &Mix,
+        sink: &mut dyn Sink,
+        index: u64,
+        live: &[Live],
+    ) -> Vec<String> {
+        let mut warnings = Vec::new();
+        for (slot, l) in live.iter().enumerate().take(mix.players.len()) {
+            let id = &mix.players[slot].id;
+            let Some(clip) = l.clip.clone() else {
+                self.unload_slot(slot, sink);
+                continue;
+            };
+            if self.pool.get(&clip).is_none() {
+                warnings.push(format!("player {id}: clip {clip} is missing from the pool"));
+                self.unload_slot(slot, sink);
+                continue;
+            }
+            self.rt[slot].looping = Arc::new(AtomicBool::new(l.looping));
+            let playing = matches!(l.state, PlayState::Playing | PlayState::Fading);
+            let paused = l.state == PlayState::Paused;
+            match self.session(slot, &clip, l.position, playing, paused) {
+                Ok(mut session) => {
+                    session.set_wrapped(l.wrapped);
+                    if playing {
+                        session.align = Some(index);
+                    }
+                    sink.send(PlayerCommand::Load {
+                        player: slot,
+                        session,
+                        crossfade: 0,
+                    });
+                    self.rt[slot].clip = Some(clip);
+                    self.rt[slot].from_cart = l.from_cart.clone();
+                }
+                Err(e) => {
+                    warnings.push(format!("player {id}: clip {clip}: {}", e.message()));
+                }
+            }
+        }
+        self.keep_cached(mix);
+        self.changed();
+        warnings
+    }
+
+    /// The pool as it is on disk now (another mixer's uploads).
+    pub fn reread_pool(&mut self, mix: &Mix) {
+        self.pool.reread();
+        self.keep_cached(mix);
+        self.pool_changed();
     }
 
     /// Some player plays or fades.

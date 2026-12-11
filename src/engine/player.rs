@@ -58,7 +58,7 @@ impl FadeCurve {
 }
 
 /// The state of a player, as the API names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[repr(u8)]
 pub enum PlayState {
@@ -141,6 +141,10 @@ pub struct Session {
     head_frames: u64,
     wrapped: bool,
     loop_now: bool,
+    /// An update without interruption: `pos` is the position at this sample
+    /// clock (a block's start); the first block it plays in skips ahead to
+    /// its own start, so it plays where the other mixer's session is.
+    pub align: Option<u64>,
     stage: Box<[f32]>,
     stage_pos: usize,
     stage_len: usize,
@@ -175,6 +179,7 @@ impl Session {
             head_frames,
             wrapped: false,
             loop_now: false,
+            align: None,
             stage: vec![0.0; STAGE_FRAMES * 2].into_boxed_slice(),
             stage_pos: 0,
             stage_len: 0,
@@ -183,6 +188,36 @@ impl Session {
 
     pub fn position(&self) -> u64 {
         self.pos
+    }
+
+    /// Looped at least once (the clip's fade in is over).
+    pub fn wrapped(&self) -> bool {
+        self.wrapped
+    }
+
+    /// Continue a play that looped already (`wrapped`), as another mixer's.
+    pub fn set_wrapped(&mut self, wrapped: bool) {
+        self.wrapped = wrapped;
+    }
+
+    /// Move `frames` ahead as playing would (looping at the out point), without
+    /// sound; a streamed clip's ring frames are skipped as they come.
+    pub fn skip(&mut self, mut frames: u64) {
+        let p = self.params;
+        while frames > 0 {
+            if self.pos >= p.out_point {
+                if self.loop_now && p.loop_start < p.out_point {
+                    self.pos = p.loop_start;
+                    self.wrapped = true;
+                } else {
+                    return;
+                }
+            }
+            let step = frames.min(p.out_point - self.pos);
+            self.pos += step;
+            self.t += step;
+            frames -= step;
+        }
     }
 
     /// The clip's fades at the current position (a fade in only before the
@@ -312,6 +347,11 @@ pub struct PlayerCounters {
     pub ends: AtomicU64,
     /// Fades (`fade`) that ended.
     pub faded: AtomicU64,
+    /// The session looped at least once.
+    pub wrapped: AtomicBool,
+    /// Something moves besides the clip: a crossfade or cut, a pause's or
+    /// resume's fade, a `fade`, the clip gain ramping.
+    pub moving: AtomicBool,
 }
 
 /// The players' counters with the block they apply at (a sequence lock: odd
@@ -344,6 +384,8 @@ pub struct PlayerSample {
     pub underruns: u64,
     pub ends: u64,
     pub faded: u64,
+    pub wrapped: bool,
+    pub moving: bool,
 }
 
 impl BankCounters {
@@ -356,6 +398,8 @@ impl BankCounters {
             underruns: 0,
             ends: 0,
             faded: 0,
+            wrapped: false,
+            moving: false,
         };
         loop {
             let s1 = self.seq.load(Ordering::Acquire);
@@ -372,6 +416,8 @@ impl BankCounters {
                     underruns: c.underruns.load(Ordering::Relaxed),
                     ends: c.ends.load(Ordering::Relaxed),
                     faded: c.faded.load(Ordering::Relaxed),
+                    wrapped: c.wrapped.load(Ordering::Relaxed),
+                    moving: c.moving.load(Ordering::Relaxed),
                 };
             }
             let index = self.index.load(Ordering::Relaxed);
@@ -570,8 +616,32 @@ impl Voice {
         }
     }
 
-    /// Render one block into `left`/`right`.
-    fn process(&mut self, block: usize, c: &PlayerCounters, ret: &mut dyn FnMut(Box<Session>)) {
+    /// A crossfade, cut, declick, fade or gain ramp runs.
+    fn moving(&self) -> bool {
+        self.outgoing.is_some()
+            || self.declick != 0
+            || self.state == PlayState::Fading
+            || self.xin_done < self.xin_len
+            || self
+                .current
+                .as_ref()
+                .is_some_and(|s| (self.gain - s.params.gain).abs() > 1e-6 && self.playing())
+    }
+
+    /// Render the block that starts at sample clock `start` into `left`/`right`.
+    fn process(
+        &mut self,
+        block: usize,
+        start: u64,
+        c: &PlayerCounters,
+        ret: &mut dyn FnMut(Box<Session>),
+    ) {
+        if let Some(s) = self.current.as_mut() {
+            if let Some(at) = s.align.take() {
+                s.loop_now = s.looping.load(Ordering::Relaxed);
+                s.skip(start.saturating_sub(at));
+            }
+        }
         if self.current.is_none() && self.outgoing.is_none() {
             if self.sounding {
                 self.left[..block].fill(0.0);
@@ -751,10 +821,16 @@ impl PlayerBank {
     /// players' state.
     pub fn process(&mut self, end: u64, c: &BankCounters, ret: &mut dyn FnMut(Box<Session>)) {
         let block = self.block;
+        let start = end.saturating_sub(block as u64);
         c.seq.fetch_add(1, Ordering::AcqRel);
         for (v, pc) in self.voices.iter_mut().zip(&c.players) {
-            v.process(block, pc, ret);
+            v.process(block, start, pc, ret);
             pc.state.store(v.shown_state() as u8, Ordering::Relaxed);
+            pc.moving.store(v.moving(), Ordering::Relaxed);
+            pc.wrapped.store(
+                v.current.as_ref().is_some_and(|s| s.wrapped),
+                Ordering::Relaxed,
+            );
             pc.session
                 .store(v.current.as_ref().map_or(0, |s| s.id), Ordering::Relaxed);
             if let Some(s) = v.current.as_ref() {
@@ -1100,6 +1176,74 @@ mod tests {
         assert_eq!(r.sample().state, PlayState::Playing);
         // 401 blocks = 38496 samples: 9600 + 6 loops of 4800 + 96.
         assert_eq!(r.sample().position, 4800 + 96);
+    }
+
+    #[test]
+    fn a_handed_over_play_goes_on_sample_exact() {
+        // Mixer A plays a looping ramp clip with a fade in; mixer B takes it
+        // over from A's position at a sample clock, loads it a few blocks
+        // later and plays the same samples as A from then on (loop seam and
+        // the fade in already done included).
+        let mut p = params(20_000);
+        p.loop_start = 1_000;
+        p.out_point = 6_000;
+        p.fade_in = 960;
+        let clip = ramp_clip(20_000);
+        let looping = || Arc::new(AtomicBool::new(true));
+        let mut a = Rig::new();
+        let mut sa = Session::new(1, clip.clone(), p, looping(), 0, None, None);
+        sa.play = true;
+        a.cmd(PlayerCommand::Load {
+            player: 0,
+            session: Box::new(sa),
+            crossfade: 0,
+        });
+        let mut out_a = Vec::new();
+        for _ in 0..70 {
+            out_a.push(a.block());
+        }
+        // The snapshot: A's state after block 70 (past the first loop).
+        let (index, samples) = a.counters.read();
+        let snap = samples[0];
+        assert!(snap.wrapped && !snap.moving && snap.state == PlayState::Playing);
+        // B runs on the same block clock, its own players stopped, and gets
+        // the session four blocks later.
+        let mut b = Rig::new();
+        b.end = a.end;
+        for _ in 0..4 {
+            out_a.push(a.block());
+            b.block();
+        }
+        let mut sb = Session::new(2, clip, p, looping(), snap.position, None, None);
+        sb.play = true;
+        sb.set_wrapped(snap.wrapped);
+        sb.align = Some(index);
+        b.cmd(PlayerCommand::Load {
+            player: 0,
+            session: Box::new(sb),
+            crossfade: 0,
+        });
+        for k in 0..120 {
+            let x = a.block();
+            let y = b.block();
+            assert_eq!(x, y, "block {k} after the takeover");
+        }
+        assert_eq!(a.sample().position, b.sample().position);
+        assert!(!b.sample().moving);
+    }
+
+    #[test]
+    fn skip_loops_and_stops_at_the_out_point() {
+        let mut p = params(1_000);
+        p.loop_start = 200;
+        let mut s = session(1, ramp_clip(1_000), p, 100, true);
+        s.loop_now = true;
+        s.skip(1_000);
+        // 100 + 900 to the out point, then 100 into the loop.
+        assert_eq!((s.position(), s.wrapped()), (300, true));
+        let mut once = session(2, ramp_clip(1_000), p, 100, true);
+        once.skip(5_000);
+        assert_eq!((once.position(), once.wrapped()), (1_000, false));
     }
 
     #[test]

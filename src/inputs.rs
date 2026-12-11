@@ -455,6 +455,13 @@ pub struct Inputs {
     last_delays_dirty: bool,
     /// MXL instances by flow id and the inode of its data file (D240).
     instances: HashMap<(Uuid, u64), MxlInstance>,
+    /// An update without interruption under way (`crate::handover`): the
+    /// automatic delay holds still (a delay change moves the outputs' index,
+    /// and both mixers must have the same). Set by the control tick.
+    pub hold: bool,
+    /// The delays taken over from another mixer: kept while `hold`, also
+    /// when an input opens later (no delay of the last run then).
+    pinned: bool,
 }
 
 impl Inputs {
@@ -508,6 +515,8 @@ impl Inputs {
             last_delays_path: config.state_dir.join("input-delays.json"),
             last_delays_dirty: false,
             instances: HashMap::new(),
+            hold: false,
+            pinned: false,
         };
         for i in 0..inputs.slots.len() {
             if let ExtraDelay::Ms(value) = inputs.slots[i].config.extra_delay {
@@ -531,6 +540,39 @@ impl Inputs {
 
     pub fn counters(&self) -> &Arc<EngineCounters> {
         &self.counters
+    }
+
+    /// Every input's extra delay (samples), as the control side set it.
+    pub fn delays(&self) -> Vec<u32> {
+        self.slots.iter().map(|s| s.delay).collect()
+    }
+
+    /// An input's delay change has not reached the DSP thread yet, or it
+    /// still fades for it.
+    pub fn moving(&self) -> bool {
+        self.slots.iter().enumerate().any(|(i, s)| {
+            self.counters.inputs[i]
+                .delay_samples
+                .load(Ordering::Relaxed)
+                != s.delay
+        })
+    }
+
+    /// Take over another mixer's delays (an update without interruption):
+    /// the outputs' index follows from them. They stay while `hold`.
+    pub fn pin_delays(&mut self, engine: &mut Engine, delays: &[u32]) {
+        let now = Instant::now();
+        for (i, &d) in delays.iter().enumerate().take(self.slots.len()) {
+            let d = d.min(self.delay_max);
+            self.slots[i].proposed = None;
+            if self.slots[i].delay != d {
+                self.set_delay(engine, i, d);
+            }
+            if self.slots[i].config.extra_delay == ExtraDelay::default() {
+                self.slots[i].hold.seed(d, now);
+            }
+        }
+        self.pinned = true;
     }
 
     fn set_delay(&mut self, engine: &mut Engine, index: usize, delay: u32) {
@@ -654,7 +696,7 @@ impl Inputs {
                 }
                 // Start at the delay this flow had last (D242): no losses while
                 // the measurement settles; the start-up phase lets it fall fast.
-                let auto = slot.config.extra_delay == ExtraDelay::default();
+                let auto = slot.config.extra_delay == ExtraDelay::default() && !self.pinned;
                 let last = self.last_delays.get(&route.flow).copied();
                 if let Some(last) =
                     last.filter(|_| auto && was == State::Waiting && slot.delay == 0)
@@ -698,6 +740,9 @@ impl Inputs {
     /// The 100 ms tick.
     pub fn tick(&mut self, engine: &mut Engine) {
         let now = Instant::now();
+        if !self.hold {
+            self.pinned = false;
+        }
         for i in 0..self.slots.len() {
             // The highest lag of this tick: a block above the read offset plus
             // the delay was late (or saved only by the read's short wait).
@@ -791,6 +836,10 @@ impl Inputs {
             slot.hold.interrupt();
         }
         if slot.config.extra_delay != ExtraDelay::default() || slot.state != State::Running {
+            return;
+        }
+        // During a handover the delay (and so the outputs' index) holds.
+        if self.hold {
             return;
         }
         // The percentile after a second of lags; a late block counts at once.

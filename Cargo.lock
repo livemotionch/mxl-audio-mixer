@@ -1042,13 +1042,14 @@ dependencies = [
 
 [[package]]
 name = "mxl-audio-mixer"
-version = "1.7.3-lm.8"
+version = "1.7.3-lm.9"
 dependencies = [
  "axum",
  "futures-util",
  "hound",
  "libc",
  "mxl",
+ "mxl-handover",
  "mxl-nmos",
  "mxl-sys",
  "nmos-events",
@@ -1069,6 +1070,19 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "mxl-handover"
+version = "0.2.0"
+source = "git+https://github.com/livemotionch/mxl-handover?tag=v0.2.0#2d8f357b91b8350eb9c3da7eecf0cefdaf449d0b"
+dependencies = [
+ "axum",
+ "libc",
+ "serde",
+ "serde_json",
+ "tracing",
  "uuid",
 ]
 

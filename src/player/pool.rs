@@ -326,6 +326,19 @@ impl Pool {
         }
     }
 
+    /// Read the pool from its directory again: clips another mixer added,
+    /// changed or removed since this one opened it (an update without
+    /// interruption). The audio of clips still there stays in RAM.
+    pub fn reread(&mut self) {
+        let mut fresh = Pool::open(&self.dir, self.limit);
+        let cache = std::mem::take(&mut self.cache);
+        fresh.cache = cache
+            .into_iter()
+            .filter(|(id, _)| fresh.get(id).is_some())
+            .collect();
+        *self = fresh;
+    }
+
     pub fn limit_bytes(&self) -> u64 {
         self.limit
     }

@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.7.3-lm.9 (Livemotion fork, 2026-12-11)
+
+- **Updates without interruption** (lm-mxl-stack `docs/function-handover.md`, crate mxl-handover v0.2.0, D351). Started with `LM_HANDOVER=standby` next to a running mixer (same seed, output domain and state directory, ports of its own), a mixer is a standby: it opens the same output flows and reads its inputs, mixes every block but writes none, does not register in NMOS, writes no state file, sends no TSL or webhook, takes no remote link, and answers 503 to every change. `GET /api/v1/handover`, `POST /api/v1/handover/freeze|load|release|activate|register|abort`.
+  - The grain is the DSP block (block n = samples [n·B, (n+1)·B) of the TAI clock, `grain_rate` 48000/B): the old mixer writes the blocks below `at`, the new one from `at`. The old one commits its last block's staged samples at once, the new one starts its commits with block `at`, so every output is written end to end at the same index (both must have the same `MIXER_BLOCK_SAMPLES`). A block skipped by a missed deadline gets its silence from the mixer that owned it.
+  - The snapshot: the show export (inputs, mix, IS-05 connections), every input's extra delay (the automatic delay holds while a handover runs), the AFV positions (taken over at once), solos and listen-back, TSL lamps, and the players at a sample clock: a playing player plays on in the new mixer sample-exact (looped or not); the audio pool is read from disk again.
+  - Ready once every input the old mixer read is read, the delays are applied, the plan is swapped and each output's index matches; busy (409 to `freeze`) while a change waits for its fade, an AFV fade runs, an input delay changes, a player fades or crossfades, or a clip without a loop ends within 3 s.
+  - A standby with no other mixer on its flows or state directory (`MIXER_STATE_DIR/running.lock`, held shared by every running mixer) starts active. A mixer that handed over leaves the state files, the output domain and the TSL lamps alone when it stops.
+- `tests/integration/handover.py`: two mixer processes on real MXL flows (a ramp input mixed into `main`, a looping player into `fx`), every sample of both read over 14 s across the handover. Build VM, 3 runs: 672 000 samples per output each, 0 missing, 0 failed reads; `main` the input ramp at one index shift, bit-exact, `fx` the clip one position per sample through the switch and its loops; 1.1 s from freeze to register. 450 unit tests (new: a played-on player is sample-exact after the takeover, `skip` loops, the blocks owned, the snapshot, the start-up decision and presence lock).
+
 ## 1.7.3-lm.8 (Livemotion fork, 2026-12-09)
 
 The tag v1.7.3-lm.7 has no image (web/package.json was not raised); lm.8 is the same change.

@@ -157,7 +157,7 @@ pub fn parse(body: &[u8]) -> Result<Vec<Display>, &'static str> {
 }
 
 /// The lamps of one tally index.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
 pub struct Lamps {
     pub screen: u16,
     pub display: u16,
@@ -247,6 +247,18 @@ impl Tally {
                 (*i, l)
             })
             .collect()
+    }
+
+    /// Take over another mixer's lamps (an update without interruption): its
+    /// TSL port is the other one's until the sender is pointed here.
+    pub fn restore(&mut self, lamps: BTreeMap<u16, Lamps>) {
+        let now = Instant::now();
+        for (index, l) in lamps {
+            let at = now
+                .checked_sub(std::time::Duration::from_secs_f64(l.age_s.max(0.0)))
+                .unwrap_or(now);
+            self.lamps.insert(index, (l, at));
+        }
     }
 
     pub fn last_packet_age_s(&self) -> Option<f64> {

@@ -134,6 +134,10 @@ jobs:
         env:
           LD_LIBRARY_PATH: /opt/mxl/lib
           IT_OUT: ${{ runner.temp }}/it
+      - name: tests/integration/handover.py
+        run: python3 tests/integration/handover.py "$RUNNER_TEMP/handover"
+        env:
+          LD_LIBRARY_PATH: /opt/mxl/lib
       - name: tests/integration/processing.sh
         run: tests/integration/processing.sh
         env:

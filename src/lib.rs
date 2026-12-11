@@ -12,6 +12,7 @@ pub mod dsp;
 pub mod engine;
 pub mod events;
 pub mod group_api;
+pub mod handover;
 pub mod history;
 pub mod inputs;
 pub mod link;
