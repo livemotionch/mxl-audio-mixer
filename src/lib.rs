@@ -35,7 +35,6 @@ pub mod show_api;
 pub mod sources;
 pub mod state;
 pub mod talkback_api;
-pub mod tally;
 pub mod tally_is07;
 #[cfg(test)]
 pub(crate) mod test_alloc;

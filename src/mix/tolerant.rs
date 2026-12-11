@@ -223,6 +223,8 @@ fn parse<T: DeserializeOwned>(mut v: Value) -> Result<(T, Vec<Removed>), String>
 /// outs, [`super::rollback`]) is undone on the JSON first.
 pub fn mix(mut v: Value) -> Result<(Mix, Vec<String>), String> {
     super::rollback::restore(&mut v);
+    // TSL's fields and blocks of an older mix go silently (1.7.3-lm.11).
+    super::no_tsl::remove(&mut v);
     let (mut mix, removed) = parse::<Mix>(v)?;
     let mut dropped: Vec<String> = removed.iter().map(|r| path_text(&r.at)).collect();
     let (notes, log) = super::upgrade::upgrade(&mut mix);

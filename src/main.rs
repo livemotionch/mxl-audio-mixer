@@ -76,15 +76,10 @@ async fn preview_task(app: App, mut stop: tokio::sync::watch::Receiver<bool>) {
 /// G6: every port this start will listen on is free, checked before the output
 /// domain is created, so a busy port (exit 75) leaves nothing behind.
 fn check_ports(config: &Config) -> Result<(), String> {
-    let mut tcp = vec![
+    let tcp = [
         ("WEB_PORT", config.web_port),
         ("NMOS_PORT", config.nmos_port),
     ];
-    if config.tsl_enable {
-        tcp.push(("TSL_TCP_PORT", config.tsl_tcp_port));
-        std::net::UdpSocket::bind(("0.0.0.0", config.tsl_udp_port))
-            .map_err(|e| format!("cannot bind TSL_UDP_PORT {}: {e}", config.tsl_udp_port))?;
-    }
     for (name, port) in tcp {
         std::net::TcpListener::bind(("0.0.0.0", port))
             .map_err(|e| format!("cannot bind {name} {port}: {e}"))?;
@@ -341,21 +336,6 @@ async fn run(mut config: Config) -> ExitCode {
     for c in control.current_label_clashes() {
         tracing::warn!("{c}: the designer cannot tell them apart; rename one");
     }
-    if let Some(target) = config.tsl_out_target.clone() {
-        let (tx, rx) = tokio::sync::watch::channel(Default::default());
-        control.tsl_out = Some(tx);
-        // A standby sends no TSL until it writes: the running mixer does.
-        let (h, screen) = (handover.clone(), config.tsl_out_screen);
-        let sender = target.clone();
-        tokio::spawn(async move {
-            when_writing(&h).await;
-            mxl_audio_mixer::tally::spawn_sender(sender, screen, rx);
-        });
-        tracing::info!(
-            "TSL UMD 5.0 output to udp {target}, screen {}",
-            config.tsl_out_screen
-        );
-    }
     // One change lock for the API and the logic's plan changes (D167).
     let changes = control.changes.clone();
     let control = Arc::new(Mutex::new(control));
@@ -455,38 +435,6 @@ async fn run(mut config: Config) -> ExitCode {
             )
         }
     };
-    if config.tsl_enable {
-        let sockets = match mxl_audio_mixer::tally::bind(&config).await {
-            Ok(s) => s,
-            Err(e) => {
-                return abort(
-                    created,
-                    &config,
-                    EX_UNAVAILABLE,
-                    format!(
-                        "cannot bind TSL_UDP_PORT {} / TSL_TCP_PORT {}: {e}",
-                        config.tsl_udp_port, config.tsl_tcp_port
-                    ),
-                )
-            }
-        };
-        let tally_control = control.clone();
-        let tally_config = config.clone();
-        mxl_audio_mixer::tally::spawn(
-            sockets,
-            Arc::new(move |packet: &[u8]| {
-                tally_control
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .tally_packet(&tally_config, packet)
-            }),
-        );
-        tracing::info!(
-            "TSL UMD 5.0 on udp/{} and tcp/{}",
-            config.tsl_udp_port,
-            config.tsl_tcp_port
-        );
-    }
     let own_mediamtx = config.preview_publish_url.is_none();
     let config = Arc::new(config);
     let mediamtx = Arc::new(mxl_audio_mixer::preview::mediamtx::Child::default());
@@ -551,17 +499,12 @@ async fn run(mut config: Config) -> ExitCode {
     tracing::info!("shutting down");
     let deadline = config.shutdown_timeout;
     let sequence = async {
-        // The logic's TSL lamps go off (D174); not those of a standby or a
-        // mixer that handed over: they are the other mixer's.
+        // A standby or a mixer that handed over leaves the state to the other.
         let owns = handover.owns_state();
         if !owns {
             tracing::info!(
-                "handover: leaving the state, the flows and the TSL lamps to the other mixer"
+                "handover: leaving the state, the flows and the output domain to the other mixer"
             );
-        }
-        let lit = control.lock().unwrap_or_else(|e| e.into_inner()).tsl_off();
-        if let (Some(target), true) = (&config.tsl_out_target, owns) {
-            mxl_audio_mixer::tally::send_off(target, config.tsl_out_screen, &lit).await;
         }
         // G8 1: fade the outputs, stop media and release the MXL readers and writers.
         tokio::task::block_in_place(|| control.lock().unwrap_or_else(|e| e.into_inner()).stop());

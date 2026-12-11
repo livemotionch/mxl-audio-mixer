@@ -118,7 +118,6 @@ fn an_action_without_a_wire_never_runs() {
                     snapshot: "s".into(),
                 },
             ),
-            block("t", K::TslOut { index: Some(1) }),
         ],
         vec![],
     );
@@ -586,39 +585,6 @@ fn a_webhook_without_a_url_never_posts() {
 }
 
 #[test]
-fn a_tsl_out_without_an_index_never_sends_and_a_shared_index_is_marked() {
-    let mut mix = mix_of(
-        vec![
-            block("b", K::Button),
-            block("t", K::TslOut { index: None }),
-            block("u", K::TslOut { index: Some(4) }),
-        ],
-        vec![out("b", "t", "left"), out("b", "u", "left")],
-    );
-    let mut logic = Logic::default();
-    logic.set_button("g", "b", true);
-    let a = tick(&mut logic, &mix);
-    assert_eq!(a.len(), 1, "only u: {a:?}");
-    assert!(matches!(a[0], Act::Tsl { index: 4, .. }));
-    let w = crate::mix::logic::warnings(&mix, &mix.logic[0].blocks);
-    assert_eq!(w.len(), 1);
-    assert_eq!(w[0].message, "choose a target");
-    // Another graph with index 4: both are marked, not refused.
-    let mut other = graph(vec![block("v", K::TslOut { index: Some(4) })], vec![]);
-    other.id = "h".into();
-    mix.logic.push(other);
-    assert_eq!(crate::mix::logic::issues(&mix), vec![]);
-    let w = crate::mix::logic::warnings(&mix, &mix.logic[0].blocks);
-    assert_eq!(w.len(), 2);
-    assert_eq!(w[1].block.as_deref(), Some("u"));
-    assert!(w[1].message.contains("TSL index 4"));
-    assert_eq!(
-        crate::mix::logic::warnings(&mix, &mix.logic[1].blocks).len(),
-        1
-    );
-}
-
-#[test]
 fn a_route_block_follows_its_input_and_waits_for_both_targets() {
     let route = |input, output: Option<&str>| K::SetRoute {
         input,
@@ -772,47 +738,6 @@ fn a_fader_follows_only_changes_above_005_db() {
     assert_eq!(at(&mut logic, -20.0), 1);
     assert_eq!(at(&mut logic, -20.04), 0);
     assert_eq!(at(&mut logic, -20.1), 1);
-}
-
-#[test]
-fn tally_on_air_mutes_when_the_lamp_is_lit() {
-    let mix = mix_of(
-        vec![
-            block("t", K::Tally { index: 5 }),
-            block(
-                "m",
-                K::SetMute {
-                    signal: "music".into(),
-                },
-            ),
-        ],
-        vec![out("t", "m", "in")],
-    );
-    let mut logic = Logic::default();
-    let on = BTreeSet::from([5]);
-    assert_eq!(logic.values("g"), None);
-    let first = tick(&mut logic, &mix);
-    assert_eq!(value(&logic, "t"), json!(false));
-    assert_eq!(
-        first,
-        vec![Act::Mute {
-            signal: "music".into(),
-            on: false
-        }]
-    );
-    tick(&mut logic, &mix); // an action runs at most every 20 ms
-    let lit = logic.tick(&Readings {
-        on_air: &on,
-        ..Readings::quiet(&mix)
-    });
-    assert_eq!(value(&logic, "t"), json!(true));
-    assert_eq!(
-        lit[0].act,
-        Act::Mute {
-            signal: "music".into(),
-            on: true
-        }
-    );
 }
 
 #[test]
@@ -1018,12 +943,6 @@ fn every_action_says_what_it_asks() {
         vec![
             block("b", K::Button),
             block("k", K::Const { value: -6.0 }),
-            block(
-                "txt",
-                K::Text {
-                    value: "ON AIR".into(),
-                },
-            ),
             block("e", K::Edge),
             block(
                 "pfl",
@@ -1073,7 +992,6 @@ fn every_action_says_what_it_asks() {
                     url: "https://user:pw@example.test/x?k=1".into(),
                 },
             ),
-            block("tsl", K::TslOut { index: Some(7) }),
             block(
                 "log",
                 K::Log {
@@ -1090,8 +1008,6 @@ fn every_action_says_what_it_asks() {
             out("e", "loud", "in"),
             out("k", "par", "value"),
             out("e", "hook", "in"),
-            out("b", "tsl", "left"),
-            out("txt", "tsl", "label"),
             out("e", "log", "in"),
             out("k", "log", "value"),
         ],
@@ -1122,19 +1038,13 @@ fn every_action_says_what_it_asks() {
                 value: -6.0,
                 ramp_ms: 50.0
             },
-            Act::Tsl {
-                index: 7,
-                left: false,
-                right: false,
-                label: "ON AIR".into()
-            },
         ]
     );
     for _ in 0..4 {
-        tick(&mut logic, &mix); // TSL runs at most every 50 ms
+        tick(&mut logic, &mix);
     }
     logic.set_button("g", "b", true);
-    assert_eq!(tick(&mut logic, &mix).len(), 4, "pfl, talk, publish, tsl");
+    assert_eq!(tick(&mut logic, &mix).len(), 3, "pfl, talk, publish");
     // The edge fires one tick later: the event actions.
     let fired = tick(&mut logic, &mix);
     assert_eq!(
@@ -1161,12 +1071,8 @@ fn every_action_says_what_it_asks() {
         described.contains(&"webhook https://example.test/x".to_string()),
         "{described:?}"
     );
-    assert!(
-        described.contains(&"TSL 7 left on right off \"ON AIR\"".to_string()),
-        "{described:?}"
-    );
     assert!(described.contains(&"monitor main source vox".to_string()));
-    assert_eq!(logic.recent("g").len(), 13);
+    assert_eq!(logic.recent("g").len(), 11);
     for _ in 0..10 {
         logic.set_button("g", "b", false);
         tick(&mut logic, &mix);
@@ -1579,18 +1485,6 @@ fn a_changed_action_acts_on_its_new_target_at_once() {
     };
     tick(&mut logic, &mix);
     assert_eq!(logic.recent("g").last().unwrap().action, "PFL music on");
-    // A TSL block moved to another index sends there.
-    mix.logic[0].blocks[1].kind = K::TslOut { index: Some(3) };
-    mix.logic[0].wires[0] = out("c", "m", "left");
-    assert_eq!(
-        tick(&mut logic, &mix),
-        vec![Act::Tsl {
-            index: 3,
-            left: true,
-            right: false,
-            label: String::new()
-        }]
-    );
 }
 
 #[test]

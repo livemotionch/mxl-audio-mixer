@@ -416,7 +416,7 @@ const NUMBER_KINDS = ["number", "integer"];
 // The parameters a new block starts with. A target (the strip, VCA, snapshot, monitor, mic, destination,
 // node or parameter, a webhook's URL) is never guessed: it stays "" (the block is valid and inert, with a
 // warning) until the operator chooses one in the list, unless a strip or bus is picked in the add row.
-// A parameter the catalog marks `blank` (a TSL out's index) starts as null, also not chosen yet (D247).
+// A parameter the catalog marks `blank` starts as null, also not chosen yet (D247).
 // Other parameters take the catalog's default, else 1000 ms or the lowest number allowed. So every block,
 // actions too, lands at once where it is dropped (D246). A string is why the block cannot be made.
 const BLANK_KINDS = ["signal", "signal-or-vca", "strip", "vca", "snapshot", "monitor", "mic", "destination", "node", "param", "url"];

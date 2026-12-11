@@ -189,10 +189,6 @@ pub enum BlockKind {
         signal: String,
         measure: Measure,
     },
-    /// TSL tally `index` is on air (the left lamp).
-    Tally {
-        index: u16,
-    },
     /// On while the UTC minute of the day is inside `[start_minute, end_minute)`.
     /// If `end_minute` is earlier, the window crosses midnight.
     Schedule {
@@ -337,12 +333,6 @@ pub enum BlockKind {
     Webhook {
         url: String,
     },
-    /// TSL UMD 5.0 display `index` on `TSL_OUT_TARGET`: `left` lamp (red),
-    /// `right` lamp (green), `label`. No index (`null`) is not chosen yet.
-    TslOut {
-        #[serde(default)]
-        index: Option<u16>,
-    },
     /// A log line and an event on the events socket when `in` fires: `message`,
     /// then `value` if wired.
     Log {
@@ -468,7 +458,6 @@ impl BlockKind {
             | Self::Pfl { .. }
             | Self::Vad { .. }
             | Self::Above { .. }
-            | Self::Tally { .. }
             | Self::Schedule { .. }
             | Self::NmosReceiver { .. }
             | Self::NmosSender { .. }
@@ -506,10 +495,6 @@ impl BlockKind {
             | Self::LoudnessControl { .. }
             | Self::Recall { .. }
             | Self::Webhook { .. } => (vec![port("in", E)], vec![]),
-            Self::TslOut { .. } => (
-                vec![port("left", B), port("right", B), port("label", S)],
-                vec![],
-            ),
             Self::Log { .. } => (vec![port("in", E), port("value", S)], vec![]),
             Self::Macro { macro_id } => {
                 let Some(m) = macros.iter().find(|m| &m.id == macro_id) else {
@@ -569,7 +554,6 @@ impl BlockKind {
             | Self::Level { .. }
             | Self::Above { .. }
             | Self::Loudness { .. }
-            | Self::Tally { .. }
             | Self::Schedule { .. }
             | Self::NmosReceiver { .. }
             | Self::NmosSender { .. }
@@ -608,7 +592,6 @@ impl BlockKind {
             Self::Level { .. } => "level",
             Self::Above { .. } => "above",
             Self::Loudness { .. } => "loudness",
-            Self::Tally { .. } => "tally",
             Self::Schedule { .. } => "schedule",
             Self::NmosReceiver { .. } => "nmos-receiver",
             Self::NmosSender { .. } => "nmos-sender",
@@ -642,7 +625,6 @@ impl BlockKind {
             Self::LoudnessControl { .. } => "loudness-control",
             Self::Recall { .. } => "recall",
             Self::Webhook { .. } => "webhook",
-            Self::TslOut { .. } => "tsl-out",
             Self::Log { .. } => "log",
             Self::Macro { .. } => "macro",
             Self::MacroIn { .. } => "macro-in",
@@ -651,15 +633,14 @@ impl BlockKind {
     }
 
     /// A target the block needs (a signal, VCA, snapshot, monitor, talkback
-    /// mic or destination, a node or parameter, a webhook's URL, a TSL out's
-    /// index) is not chosen yet (`""`, the index `null`). Such
+    /// mic or destination, a node or parameter, a webhook's URL) is not chosen
+    /// yet (`""`, `null`). Such
     /// a block validates, never acts, reads off, 0 or the floor, and is listed
     /// in the graph's `warnings` (D164).
     pub fn target_unset(&self) -> bool {
         match self {
             Self::Recall { snapshot } => snapshot.is_empty(),
             Self::Webhook { url } => url.is_empty(),
-            Self::TslOut { index } => index.is_none(),
             Self::SetRoute { input, output } => input.is_none() || output.is_none(),
             Self::SetTalk { mic, destination } => mic.is_empty() || destination.is_empty(),
             Self::SetMonitor { monitor, .. } => monitor.is_empty(),
@@ -912,25 +893,16 @@ impl Context {
 }
 
 /// Not errors, but markers for the UI: blocks whose target is not chosen yet
-/// ([`BlockKind::target_unset`], "choose a target"), and `tsl-out` blocks whose
-/// index another `tsl-out` of the show (any graph or macro) uses too: they
-/// would write one display (D247); route blocks of different graphs or
-/// macros on one virtual output likewise (D248).
+/// ([`BlockKind::target_unset`], "choose a target"), and route blocks of
+/// different graphs or macros on one virtual output: they would set one
+/// output (D248).
 pub fn warnings(mix: &Mix, blocks: &[Block]) -> Vec<Issue> {
-    let tsl = |k: &BlockKind| match k {
-        BlockKind::TslOut { index } => *index,
-        _ => None,
-    };
     let route = |k: &BlockKind| match k {
         BlockKind::SetRoute { output, .. } => output.clone(),
         _ => None,
     };
-    let mut uses: BTreeMap<u16, usize> = BTreeMap::new();
     let mut routes: BTreeMap<String, usize> = BTreeMap::new();
     for b in mix.logic_blocks() {
-        if let Some(i) = tsl(&b.kind) {
-            *uses.entry(i).or_default() += 1;
-        }
         if let Some(o) = route(&b.kind) {
             *routes.entry(o).or_default() += 1;
         }
@@ -949,17 +921,13 @@ pub fn warnings(mix: &Mix, blocks: &[Block]) -> Vec<Issue> {
             if b.kind.target_unset() {
                 return Some(issue(b, "choose a target".into()));
             }
-            if let Some(o) = route(&b.kind) {
-                return (routes.get(&o).copied().unwrap_or(0) > 1).then(|| {
-                    issue(
-                        b,
-                        format!("virtual output {o} is set by another route block too"),
-                    )
-                });
-            }
-            let i = tsl(&b.kind)?;
-            (uses.get(&i).copied().unwrap_or(0) > 1)
-                .then(|| issue(b, format!("TSL index {i} is used by another tsl-out too")))
+            let o = route(&b.kind)?;
+            (routes.get(&o).copied().unwrap_or(0) > 1).then(|| {
+                issue(
+                    b,
+                    format!("virtual output {o} is set by another route block too"),
+                )
+            })
         })
         .collect()
 }
@@ -1480,9 +1448,6 @@ fn check_block(mix: &Mix, kind: &BlockKind, in_macro: bool) -> BlockCheck {
                 Ok(())
             }
         }
-        BlockKind::TslOut { index: Some(index) } if *index > 65534 => {
-            Err((None, "index must be 0 to 65534".into()))
-        }
         BlockKind::Log { message } => plain(text("message", message)),
         BlockKind::Macro { macro_id } => {
             if mix.logic_macro(macro_id).is_none() {
@@ -1995,14 +1960,6 @@ pub(crate) mod tests {
             signal: String::new(),
             threshold_db: 1e6,
         }));
-        // A TSL out dropped from the palette has no index yet: valid, inert;
-        // a show of 1.4 has one.
-        let tsl = BlockKind::TslOut { index: None };
-        assert!(tsl.target_unset());
-        assert!(!bad(tsl));
-        let old: BlockKind =
-            serde_json::from_value(serde_json::json!({"type": "tsl-out", "index": 3})).unwrap();
-        assert_eq!(old, BlockKind::TslOut { index: Some(3) });
         assert!(!bad(BlockKind::Fader {
             signal: "vox".into(),
             threshold_db: -20.0,
@@ -2055,7 +2012,6 @@ pub(crate) mod tests {
             monitor: "nope".into(),
             source: None
         }));
-        assert!(bad(BlockKind::TslOut { index: Some(65535) }));
         assert!(bad(BlockKind::Macro {
             macro_id: "nope".into()
         }));
@@ -2382,8 +2338,9 @@ pub(crate) mod tests {
 
     #[test]
     fn a_1_2_show_loads_and_validates() {
-        // Every 1.2.0 block type, wired the way 1.2 allowed (all numbers).
-        let show = serde_json::json!({
+        // Every 1.2.0 block type, wired the way 1.2 allowed (all numbers); its
+        // TSL `tally` block goes with its wire when it loads (1.7.3-lm.11).
+        let mut show = serde_json::json!({
             "strips": [],
             "logic": [{
                 "id": "old", "name": "Old",
@@ -2423,8 +2380,12 @@ pub(crate) mod tests {
                 ]
             }]
         });
+        crate::mix::no_tsl::remove(&mut show);
         let mix: Mix = serde_json::from_value(show).unwrap();
         assert_eq!(issues(&mix), vec![]);
+        assert_eq!(mix.logic[0].blocks.len(), 15);
+        assert!(mix.logic[0].blocks.iter().all(|b| b.id != "t"));
+        assert_eq!(mix.logic[0].wires.len(), 13);
         // Unchanged when written again, except set-fader's ramp default.
         let back: Mix = serde_json::from_value(serde_json::to_value(&mix).unwrap()).unwrap();
         assert_eq!(back, mix);

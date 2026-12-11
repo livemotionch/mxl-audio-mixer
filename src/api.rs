@@ -105,19 +105,10 @@ async fn taps(State(app): State<App>) -> Json<Value> {
     Json(Value::Object(map))
 }
 
-/// The TSL receiver's settings, the lamps of every tally index seen, and the
-/// strips that follow one.
+/// The strips with a tally and the inputs with an activated IS-07 tally
+/// receiver ([`crate::control::Control::tally_status`]).
 async fn tally(State(app): State<App>) -> Json<Value> {
-    let c = &app.config;
-    let control = app.control();
-    let mut v = control.tally_status();
-    v["enabled"] = json!(c.tsl_enable);
-    v["udp_port"] = json!(c.tsl_udp_port);
-    v["tcp_port"] = json!(c.tsl_tcp_port);
-    v["screen"] = json!(c.tsl_screen);
-    v["map"] = json!(c.tsl_map);
-    v["lamps"] = json!(control.tally.lamps());
-    Json(v)
+    Json(app.control().tally_status())
 }
 
 /// The mix's audio-follows-video settings (Livemotion fork, D339):
@@ -503,9 +494,6 @@ pub(crate) struct StripBody {
     recall_safe: Option<bool>,
     solo_safe: Option<bool>,
     mute_safe: Option<bool>,
-    /// `null` clears it.
-    #[serde(default, deserialize_with = "present")]
-    tally_index: Option<Option<u16>>,
     #[serde(default, deserialize_with = "present")]
     afv: Option<Option<Afv>>,
     /// `[]` removes the surround panner (1:1 again).
@@ -532,9 +520,6 @@ fn colour(v: String) -> Option<String> {
 
 impl StripBody {
     pub(crate) fn apply(self, s: &mut Strip) {
-        if let Some(v) = self.tally_index {
-            s.tally_index = v;
-        }
         if let Some(v) = self.afv {
             s.afv = v;
         }
@@ -649,7 +634,6 @@ async fn create_strip(State(app): State<App>, bytes: axum::body::Bytes) -> Respo
             recall_safe: false,
             solo_safe: false,
             mute_safe: false,
-            tally_index: None,
             afv: None,
             surround: Vec::new(),
             members: Vec::new(),

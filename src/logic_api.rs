@@ -851,11 +851,6 @@ pub fn catalog_json() -> Value {
             ],
         ),
         (
-            BlockKind::Tally { index: 0 },
-            "Tally on air",
-            vec![int("index", 0.0, 65535.0)],
-        ),
-        (
             BlockKind::Schedule {
                 start_minute: 0,
                 end_minute: 0,
@@ -1040,12 +1035,6 @@ pub fn catalog_json() -> Value {
             vec![p("url", "url")],
         ),
         (
-            BlockKind::TslOut { index: None },
-            "TSL tally out",
-            // Starts without an index (`null`, chosen in the list; D247).
-            vec![blank(int("index", 0.0, 65534.0))],
-        ),
-        (
             BlockKind::Log { message: s() },
             "Log / marker",
             vec![
@@ -1114,7 +1103,7 @@ mod tests {
             .collect();
         let unique: std::collections::BTreeSet<&str> = types.iter().copied().collect();
         assert_eq!(types.len(), unique.len());
-        assert_eq!(types.len(), 50);
+        assert_eq!(types.len(), 48);
         let edge = c
             .as_array()
             .unwrap()

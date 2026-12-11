@@ -690,6 +690,11 @@ The control room is a dedicated part of the engine and UI, not just another bus.
   - left lamp (LH) = red = on air; right lamp (RH) = green = on preview;
   - labels in UTF-16;
   - a full state after every change and at least once per second.
+- **Livemotion fork (1.7.3-lm.11): not TSL.** The fork has no TSL receiver and no TSL
+  output: its tally is IS-07 only (below). The Livemotion stack takes TSL from outside
+  and delivers it over IS-07 (lm-mxl-stack `docs/tally-is07.md`). The TSL parts of this
+  section and of §11.1 (`tally` input, "TSL tally out", `TSL_*` settings) describe
+  upstream.
 - The mixer has a TSL 5.0 receiver (`TSL_ENABLE`, `TSL_UDP_PORT`, `TSL_TCP_PORT`,
   `TSL_SCREEN`, `TSL_MAP`, as in mxl-multiviewer and mxl-webrtc-monitor):
   - tally is available to the logic editor (§11);
@@ -700,7 +705,7 @@ The control room is a dedicated part of the engine and UI, not just another bus.
   transport), Program and Preview, described `MXL audio input {n} Tally Program` /
   `… Preview`. A controller connects them over IS-05 to the tally of the Source the input
   carries. While one of them is activated, the strips of that input follow it (Program:
-  AFV opens; Preview: green) and ignore their TSL tally index; a lost link holds the last
+  AFV opens; Preview: green); a lost link holds the last
   state and is shown. Status per strip and input: `tally_state {program, preview, link,
   path}`; metric `tally_latency_seconds`.
 - **AFV fades (Livemotion fork):** every AFV fade is equal power (gain sin(p·π/2) over a

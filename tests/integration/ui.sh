@@ -22,10 +22,30 @@ FLOW=88888888-8888-4888-8888-888888888888
 DOMAIN=99999999-9999-4999-8999-999999999999
 start_tone "$WORK/mxl/tones" "$FLOW" --domain-id "$DOMAIN" --channels 2
 wait_until 10 "tone flow" test -d "$WORK/mxl/tones/$FLOW.mxl-flow"
-TSL_UDP=${TSL_TEST_UDP:-8930}
-start_mixer NMOS_SEED=it-ui MIXER_OUTPUTS='[{"label": "PGM", "format": "5.1"}, {"label": "Clean"}]' TSL_ENABLE=true TSL_UDP_PORT="$TSL_UDP" TSL_TCP_PORT=$((TSL_UDP + 1))
+start_mixer NMOS_SEED=it-ui MIXER_OUTPUTS='[{"label": "PGM", "format": "5.1"}, {"label": "Clean"}]'
 route 1 "$DOMAIN" "$FLOW"
 wait_until 5 "input 1 running" is_state 1 running
+
+# Input 1's IS-07 tally receivers connected to is07-fake-source (is07-kit), for
+# the tally part of ui.mjs; without is07-kit (not in CI) that part is skipped.
+FAKE=${IS07_FAKE_SOURCE:-$(command -v is07-fake-source || true)}
+IS07PROBE=${IS07_PROBE:-$(command -v is07-probe || true)}
+IS07_FAKE_PORT=
+if [[ -n "$FAKE" && -n "$IS07PROBE" ]]; then
+    IS07_FAKE_PORT=${IS07_TEST_PORT:-8926}
+    "$FAKE" --port "$IS07_FAKE_PORT" --host "$HOST_IP" "Cam 1 Program" "Cam 1 Preview" \
+        >"$WORK/fake.json" 2>>"$IT_OUT/ui-fake-source.log" &
+    PIDS+=("$!")
+    wait_until 10 "is07-fake-source" http_ok "http://127.0.0.1:$IS07_FAKE_PORT/fake/sources"
+    for kind in Program Preview; do
+        rx=$(json "$NMOS/x-nmos/node/v1.3/receivers" "[r['id'] for r in d if r['description'] == 'MXL audio input 1 Tally $kind'][0]")
+        tx=$(python3 -c "import json,sys; print([j['sender_id'] for j in map(json.loads, open('$WORK/fake.json')) if j['name'] == sys.argv[1]][0])" "Cam 1 $kind")
+        "$IS07PROBE" connect "$NMOS/x-nmos/connection/v1.2/single/receivers/$rx" \
+            "http://127.0.0.1:$IS07_FAKE_PORT/x-nmos/connection/v1.2/single/senders/$tx" >/dev/null
+    done
+elif [[ -n "${CI:-}" ]]; then
+    fail "is07-kit is not installed"
+fi
 
 grep -q 'id="app"' <(curl -fsS "$WEB/") || fail "the binary has no UI build (cd web && npm ci && npm run build, then cargo build)"
 api POST /api/v1/strips '{"id": "vox", "name": "Vox", "format": "mono", "colour": "#4da3ff", "patch": [{"input": 1, "channel": 1}]}' >/dev/null
@@ -36,7 +56,7 @@ api PUT /api/v1/sends/vox/main >/dev/null
 api PUT /api/v1/sends/gtr/main >/dev/null
 api PUT /api/v1/outputs/main >/dev/null
 
-TSL_UDP="$TSL_UDP" node "$ROOT/web/tests/ui.mjs" "$WEB" "$IT_OUT/ui" || fail "web/tests/ui.mjs"
+IS07_FAKE_PORT="$IS07_FAKE_PORT" node "$ROOT/web/tests/ui.mjs" "$WEB" "$IT_OUT/ui" || fail "web/tests/ui.mjs"
 node "$ROOT/web/tests/logic.mjs" "$WEB" "$IT_OUT/ui" || fail "web/tests/logic.mjs"
 node "$ROOT/web/tests/console.mjs" "$WEB" "$IT_OUT/ui" || fail "web/tests/console.mjs"
 node "$ROOT/web/tests/spatial.mjs" "$WEB" "$IT_OUT/ui" || fail "web/tests/spatial.mjs"

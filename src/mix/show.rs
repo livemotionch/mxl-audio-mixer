@@ -534,7 +534,6 @@ mod tests {
             recall_safe: false,
             solo_safe: false,
             mute_safe: false,
-            tally_index: None,
             afv: None,
             surround: Vec::new(),
             members: Vec::new(),

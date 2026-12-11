@@ -215,24 +215,17 @@ try {
   });
   pass("paste into another graph: the blocks and their cable, ids free in that graph");
 
-  // A webhook and a TSL out drop where they land (1.5.0, D3), without a URL (inert, marked) and at
-  // without an index; both are typed in the list.
+  // A webhook drops where it lands (1.5.0, D3), without a URL (inert, marked); it is typed in the list.
   const obox = await page.locator(".logiccanvas").boundingBox();
   await page.locator('.lpalette [data-palette="webhook"]').dragTo(page.locator(".logiccanvas"), { targetPosition: { x: obox.width - 300, y: 120 } });
   await until("the webhook dropped", async () => (await graphOf(other.id)).blocks.some((b) => b.type === "webhook" && b.url === ""));
-  await page.locator('.lpalette [data-palette="tsl-out"]').dragTo(page.locator(".logiccanvas"), { targetPosition: { x: obox.width - 300, y: 260 } });
-  await until("the TSL out dropped", async () => (await graphOf(other.id)).blocks.some((b) => b.type === "tsl-out" && b.index === null));
-  await until("the TSL out marked", async () => (await graphOf(other.id)).warnings?.some((w) => w.block === "tsl-out-1" && w.message === "choose a target"));
-  await page.getByLabel("tsl-out-1 index", { exact: true }).fill("5");
-  await page.getByLabel("tsl-out-1 index", { exact: true }).press("Enter");
-  await until("the TSL index", async () => (await graphOf(other.id)).blocks.some((b) => b.id === "tsl-out-1" && b.index === 5));
   await until("the webhook marked", async () => (await graphOf(other.id)).warnings?.some((w) => w.block === "webhook-1"));
   await until("the webhook drawn", async () => (await node("webhook-1").innerText()).includes("no target yet"));
   await page.getByLabel("webhook-1 url", { exact: true }).fill("http://127.0.0.1:9/hook");
   await page.getByLabel("webhook-1 url", { exact: true }).press("Enter");
   await until("the webhook URL", async () => (await graphOf(other.id)).blocks.some((b) => b.type === "webhook" && b.url === "http://127.0.0.1:9/hook"));
   await page.screenshot({ path: `${out}/amx15-d3-dropped.png` });
-  pass("webhook and TSL out drop where they land; URL and index are chosen in the list");
+  pass("a webhook drops where it lands; its URL is chosen in the list");
 
   // A fader position's "High at" column (1.5.0, D1): on/off inputs it feeds are on from there.
   await page.getByLabel("Block type").selectOption("fader");
@@ -268,8 +261,6 @@ try {
   const ids = new Set(into.blocks.map((b) => b.id));
   const added = into.wires.slice(src.wires.length);
   if (!added.length || added.some((w) => old.has(w.from_block) || old.has(w.to_block) || !ids.has(w.from_block) || !ids.has(w.to_block))) throw new Error(`copied cables: ${JSON.stringify(added)}`);
-  // Two TSL outs on index 5 now: both marked.
-  await until("TSL index shared", async () => (await graphOf(other.id)).warnings?.filter((w) => w.message.includes("TSL index 5")).length === 2);
   await until("Other opened", async () => (await page.getByLabel("Logic graph", { exact: true }).inputValue()) === other.id);
   await page.screenshot({ path: `${out}/amx15-d2-copied.png` });
   pass("copy logic: to a new graph (dry run) and into an existing graph, ids free there, cables follow");

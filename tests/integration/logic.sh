@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # The logic editor (§11) end to end through MXL: an HTTP trigger through a
 # toggle mutes a strip; a soft key through a select ramps its fader (sample-exact
-# on the output); the same key publishes a bus, sends TSL UMD 5.0 to a UDP
-# listener and posts a webhook; a log block reaches the events WebSocket; dry
+# on the output); the same key publishes a bus and posts a webhook; a log
+# block reaches the events WebSocket; TSL blocks (gone in 1.7.3-lm.11) are
+# refused by the API; dry
 # run lists without acting and applies when it ends; a macro (batch endpoint)
 # mutes a bus; type errors answer 400 with the block and port; a stale revision
 # answers 409; logic_actions_total counts.
@@ -11,15 +12,14 @@ source "$(dirname "$0")/lib.sh"
 
 FLOW=a1a1a1a1-a1a1-4a1a-8a1a-a1a1a1a1a1a1
 DOMAIN=b2b2b2b2-b2b2-4b2b-8b2b-b2b2b2b2b2b2
-TSL_PORT=${LOGIC_TEST_TSL:-8930}
 HOOK_PORT=${LOGIC_TEST_HOOK:-8931}
 start_tone "$WORK/mxl/tones" "$FLOW" --domain-id "$DOMAIN" --channels 2
 wait_until 10 "tone flow" test -d "$WORK/mxl/tones/$FLOW.mxl-flow"
-start_mixer NMOS_SEED=it-logic TSL_OUT_TARGET="127.0.0.1:$TSL_PORT" TSL_OUT_SCREEN=4 MIXER_TEST_LOGIC_SWAP_DELAY_MS=400
+start_mixer NMOS_SEED=it-logic MIXER_TEST_LOGIC_SWAP_DELAY_MS=400
 route 1 "$DOMAIN" "$FLOW"
 wait_until 5 "input 1 running" is_state 1 running
 
-# A webhook receiver and a TSL listener, each writing what it got last.
+# A webhook receiver, writing what it got last.
 python3 - "$HOOK_PORT" "$WORK/hook.json" <<'EOF' &
 import http.server, sys
 port, path = int(sys.argv[1]), sys.argv[2]
@@ -35,27 +35,6 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 http.server.HTTPServer(("127.0.0.1", port), H).serve_forever()
-EOF
-PIDS+=("$!")
-python3 - "$TSL_PORT" "$WORK/tsl.json" <<'EOF' &
-import json, os, socket, struct, sys
-port, path = int(sys.argv[1]), sys.argv[2]
-s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-s.bind(("127.0.0.1", port))
-count = 0
-while True:
-    p, _ = s.recvfrom(65536)
-    count += 1
-    _, _, flags, screen = struct.unpack_from("<HBBH", p)
-    i, out = 6, []
-    while i + 6 <= len(p):
-        index, control, n = struct.unpack_from("<HHH", p, i)
-        label = p[i + 6:i + 6 + n].decode("utf-16-le" if flags & 1 else "ascii")
-        out.append({"screen": screen, "index": index, "lh": (control >> 4) & 3, "rh": control & 3, "label": label})
-        i += 6 + n
-    with open(path + ".tmp", "w") as f:
-        json.dump({"packets": count, "displays": out}, f)
-    os.replace(path + ".tmp", path)
 EOF
 PIDS+=("$!")
 
@@ -83,8 +62,6 @@ api PUT /api/v1/logic/show '{
     {"id": "sel", "type": "select", "inputs": 2, "value_type": "level"},
     {"id": "fader", "type": "set-fader", "signal": "vox", "ramp_ms": 0},
     {"id": "pub", "type": "set-publish", "signal": "aux"},
-    {"id": "label", "type": "text", "value": "LOGIC"},
-    {"id": "tsl", "type": "tsl-out", "index": 7},
     {"id": "hook", "type": "webhook", "url": "http://127.0.0.1:'"$HOOK_PORT"'/hook"},
     {"id": "log", "type": "log", "message": "marker"}
   ],
@@ -96,8 +73,6 @@ api PUT /api/v1/logic/show '{
     {"from_block": "down", "from_port": "out", "to_block": "sel", "to_port": "in1"},
     {"from_block": "sel", "from_port": "out", "to_block": "fader", "to_port": "level"},
     {"from_block": "soft", "from_port": "out", "to_block": "pub", "to_port": "in"},
-    {"from_block": "soft", "from_port": "out", "to_block": "tsl", "to_port": "left"},
-    {"from_block": "label", "from_port": "out", "to_block": "tsl", "to_port": "label"},
     {"from_block": "soft", "from_port": "out", "to_block": "hook", "to_port": "in"},
     {"from_block": "go", "from_port": "out", "to_block": "log", "to_port": "in"},
     {"from_block": "sel", "from_port": "out", "to_block": "log", "to_port": "value"}
@@ -105,6 +80,12 @@ api PUT /api/v1/logic/show '{
 }' >/dev/null
 [[ "$(json "$WEB/api/v1/logic/show" "d['ports']['sel']['outputs'][0]['type']")" == level ]] || fail "ports"
 pass "graph saved with typed ports"
+for block in '{"id": "t", "type": "tally", "index": 3}' '{"id": "t", "type": "tsl-out", "index": 7}'; do
+    code=$(curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' \
+        -d '{"name": "Old", "blocks": ['"$block"'], "wires": []}' "$WEB/api/v1/logic/old")
+    [[ "$code" == 400 ]] || fail "TSL block $block: HTTP $code"
+done
+pass "TSL blocks (tally, tsl-out) refused by the API"
 
 strip() { json "$WEB/api/v1/strips/vox" "$1"; }
 # is <url> <python expression> <value>: evaluated on every try of wait_until.
@@ -126,18 +107,6 @@ pass "soft key → select → set-fader: −6.02 dB on the output, sample-exact"
 
 wait_until 5 "aux published" is "$WEB/api/v1/outputs" "any(o['signal'] == 'aux' for o in d)" True
 pass "soft key → set-publish: aux published (the plan swapped)"
-
-wait_until 3 "TSL packet" test -s "$WORK/tsl.json"
-tsl=$(cat "$WORK/tsl.json")
-python3 - "$tsl" <<'EOF' || fail "TSL: $tsl"
-import json, sys
-d = json.loads(sys.argv[1])["displays"]
-assert d == [{"screen": 4, "index": 7, "lh": 1, "rh": 0, "label": "LOGIC"}], d
-EOF
-sleep 1.2
-again=$(python3 -c "import json; print(json.load(open('$WORK/tsl.json'))['packets'])")
-((again >= 2)) || fail "TSL is not repeated: $again packets"
-pass "soft key → tsl-out: screen 4 index 7 red, label LOGIC; repeated ($again packets)"
 
 wait_until 3 "webhook" test -s "$WORK/hook.json"
 python3 -c "import json; d = json.load(open('$WORK/hook.json')); assert d == {'graph': 'show', 'block': 'hook', 'value': 1}, d" || fail "webhook body $(cat "$WORK/hook.json")"
@@ -175,9 +144,7 @@ wait_until 3 "dry-run actions" is "$WEB/api/v1/logic/show" "any(a['dry_run'] and
 sleep 0.3
 [[ "$(strip "round(d['fader_db'], 3)")" == -6.021 ]] || fail "dry run moved the fader"
 [[ "$(json "$WEB/api/v1/outputs" "any(o['signal'] == 'aux' for o in d)")" == True ]] || fail "dry run unpublished"
-off=$(python3 -c "print({'screen': 4, 'index': 7, 'lh': 0, 'rh': 0, 'label': ''})")
-wait_until 3 "TSL index 7 off" is "file://$WORK/tsl.json" "d['displays'][0]" "$off"
-pass "dry run: actions listed, nothing applied; TSL index 7 switched off"
+pass "dry run: actions listed, nothing applied"
 api PATCH /api/v1/logic/show '{"dry_run": false}' >/dev/null
 wait_until 3 "fader back" is "$VOX" "round(d['fader_db'], 3)" 0.0
 wait_until 5 "aux unpublished" is "$WEB/api/v1/outputs" "any(o['signal'] == 'aux' for o in d)" False

@@ -448,7 +448,7 @@ export function autoGain(id) {
   return v === null ? -Infinity : v;
 }
 
-/** The tally of a strip: { index, on_air, preview, afv, afv_open }, or null. */
+/** The tally of a strip: { input, on_air, preview, afv, afv_open, tally_state }, or null. */
 export const tallyOf = (id) => live.status?.tally?.state?.strips?.[id] || null;
 
 /** Ask for the analyser's values (spectrum, goniometer) or stop them. */

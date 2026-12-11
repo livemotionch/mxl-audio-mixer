@@ -43,11 +43,6 @@ spec:
               containerPort: 8190
             - name: nmos
               containerPort: 3342
-            - name: tsl-udp
-              containerPort: 8910
-              protocol: UDP
-            - name: tsl-tcp
-              containerPort: 8911
             # Only for the built-in MediaMTX (PREVIEW_PUBLISH_URL unset): WHEP, and
             # ICE on the node's address (§18).
             # - name: whep
@@ -97,13 +92,6 @@ spec:
             # Operator-screen widgets framed by the production designer.
             - name: WIDGET_FRAME_ANCESTORS
               value: "'self' https://designer.example"
-            # Tally from the platform's tally calculator (audio-follows-video).
-            - name: TSL_ENABLE
-              value: "true"
-            - name: TSL_UDP_PORT
-              value: "8910"
-            - name: TSL_TCP_PORT
-              value: "8911"
             # Monitors in the browser through the platform's MediaMTX (Appendix B.1).
             # Unset PREVIEW_PUBLISH_URL: the built-in MediaMTX (ports above).
             - name: PREVIEW_PUBLISH_URL
@@ -176,10 +164,3 @@ spec:
     - name: nmos
       port: 3342
       targetPort: nmos
-    - name: tsl-udp
-      port: 8910
-      targetPort: tsl-udp
-      protocol: UDP
-    - name: tsl-tcp
-      port: 8911
-      targetPort: tsl-tcp

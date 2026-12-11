@@ -190,9 +190,6 @@ pub struct Strip {
     /// Mute groups never mute this signal (§9 isolate).
     #[serde(default)]
     pub mute_safe: bool,
-    /// The tally index (§10.3) this strip follows.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tally_index: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub afv: Option<Afv>,
     /// The strip's surround panner (A6–A8): how its post-pan sends into a 5.1,
@@ -504,7 +501,6 @@ impl Strip {
             recall_safe: false,
             solo_safe: false,
             mute_safe: false,
-            tally_index: None,
             afv: None,
             surround: Vec::new(),
             members: Vec::new(),
@@ -2353,7 +2349,6 @@ pub(crate) mod tests {
             recall_safe: false,
             solo_safe: false,
             mute_safe: false,
-            tally_index: None,
             afv: None,
             surround: Vec::new(),
             members: Vec::new(),

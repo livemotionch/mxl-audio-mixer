@@ -194,7 +194,7 @@ jobs:
         env:
           LD_LIBRARY_PATH: /opt/mxl/lib
           IT_OUT: ${{ runner.temp }}/it
-      - name: tests/integration/logic.sh (logic graphs, macros, TSL out, webhooks)
+      - name: tests/integration/logic.sh (logic graphs, macros, webhooks)
         run: tests/integration/logic.sh
         env:
           LD_LIBRARY_PATH: /opt/mxl/lib

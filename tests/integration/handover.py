@@ -21,6 +21,13 @@ is a standby (the presence lock). `mxl-mixer-probe
     MIXER_BIN=target/release/mxl-audio-mixer TONE_BIN=… PROBE_BIN=… \\
         LD_LIBRARY_PATH=/opt/mxl/lib python3 tests/integration/handover.py [/tmp/mixer-handover]
 
+`MIXER_BIN_A` is the running mixer's binary (default `MIXER_BIN`): an older
+version hands over to this one. Both get TSL settings (`TSL_*`); this version
+has no TSL (1.7.3-lm.11) and ignores them. When A has TSL (1.7.3-lm.10 or
+older), its show gets a strip with a TSL tally index (lit over UDP, so the
+snapshot carries TSL lamps) and a logic graph with `tally` and `tsl-out`
+blocks: B loads it without warnings, without them and with the rest.
+
 Exit status 0 when every check passes. The flows go below the given
 directory (default /tmp/mixer-handover; a small /dev/shm is too small).
 """
@@ -28,6 +35,7 @@ import json, math, os, shutil, signal, socket, struct, subprocess, sys, time, ur
 
 ROOT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 MIXER = os.environ.get("MIXER_BIN", f"{ROOT_DIR}/target/release/mxl-audio-mixer")
+MIXER_A = os.environ.get("MIXER_BIN_A", MIXER)
 TONE = os.environ.get("TONE_BIN", f"{ROOT_DIR}/target/release/mxl-mixer-tone")
 PROBE = os.environ.get("PROBE_BIN", f"{ROOT_DIR}/target/release/mxl-mixer-probe")
 ROOT = sys.argv[1] if len(sys.argv) > 1 else "/tmp/mixer-handover"
@@ -37,6 +45,7 @@ FLOW = "66666666-6666-4666-8666-666666666601"
 DOMAIN = "77777777-7777-4777-8777-777777777701"
 CLIP_LEN = 48_000  # 1 s, looping: position k carries k / 65536
 PROBE_S = 14
+TSL_UDP, TSL_TCP = 18910, 18911
 procs, failures = [], []
 
 
@@ -86,13 +95,21 @@ def host_ip():
         s.close()
 
 
+def tsl_packet(index, lh, label):
+    """A TSL UMD 5.0 packet: one display message, `lh` the left lamp."""
+    text = label.encode()
+    body = struct.pack("<BBH", 0, 0, 0) + struct.pack("<HHH", index, lh << 4 | 3 << 6, len(text)) + text
+    return struct.pack("<H", len(body)) + body
+
+
 def mixer(name, env, extra=None):
     web, nmos, rtsp, whep, ice = PORTS[name]
     e = dict(env)
     e.update({"WEB_PORT": str(web), "NMOS_PORT": str(nmos), "MEDIAMTX_RTSP_PORT": str(rtsp),
               "MEDIAMTX_WHEP_PORT": str(whep), "MEDIAMTX_ICE_UDP_PORT": str(ice)})
     e.update(extra or {})
-    p = subprocess.Popen([MIXER], env=e, stderr=subprocess.STDOUT, stdout=open(f"{ROOT}/{name}.log", "a"))
+    binary = MIXER_A if name == "a" else MIXER
+    p = subprocess.Popen([binary], env=e, stderr=subprocess.STDOUT, stdout=open(f"{ROOT}/{name}.log", "a"))
     procs.append(p)
     wait(f"mixer {name}", lambda: call("GET", f"http://127.0.0.1:{web}/livez")[0] == 200, 60)
     return p
@@ -141,13 +158,16 @@ def main():
     wait("tone flow", lambda: os.path.isdir(f"{ROOT}/tones/{FLOW}.mxl-flow"))
     env = dict(os.environ)
     for k in ["NMOS_REGISTRY_ADDRESS", "NMOS_REGISTRY_PORT", "PREVIEW_PUBLISH_URL", "LM_HANDOVER",
-              "MEDIAMTX_API_URL", "TSL_OUT_TARGET"]:
+              "MEDIAMTX_API_URL"]:
         env.pop(k, None)
     env.update({
         "HOST_ID": "ho", "NMOS_HOST_ADDRESS": host_ip(), "MXL_DOMAIN_SCAN_PATH": ROOT,
         "MXL_OUTPUT_DOMAIN_DIR": f"{ROOT}/mixer", "MIXER_STATE_DIR": f"{ROOT}/state",
         "MIXER_INPUT_FLOWS": "2", "NMOS_SEED": "handover-audio", "LOG_LEVEL": "info",
         "MXL_CLEANUP_ON_EXIT": "true",
+        # TSL of an older version's instance: only an A with TSL uses them.
+        "TSL_ENABLE": "true", "TSL_UDP_PORT": str(TSL_UDP), "TSL_TCP_PORT": str(TSL_TCP),
+        "TSL_SCREEN": "-1", "TSL_MAP": "3:3", "TSL_OUT_TARGET": "127.0.0.1:18912", "TSL_OUT_SCREEN": "0",
     })
 
     # A standby with no other mixer on its flows starts active.
@@ -206,6 +226,30 @@ def main():
     call("POST", api("a", "/players/pl-2/loop"), {"on": True})
     call("POST", api("a", "/players/pl-2/play"), {})
     flows = {o: call("GET", api("a", f"/outputs/{o}"))[1]["mxl_flow_id"] for o in ("main", "fx")}
+    # An A with TSL: a strip following TSL index 3 (lit), logic with TSL blocks.
+    code, _ = call("POST", api("a", "/strips"), {
+        "id": "cam", "format": "mono", "patch": [{"input": 1, "channel": 1}], "tally_index": 3,
+        "afv": {"enabled": True, "depth_db": "-inf", "fade_in_ms": 0, "fade_out_ms": 0}}, ok=(400,))
+    old_tsl = code in (200, 201)
+    print(f"     A {call('GET', api('a', '/status'))[1].get('version')}: "
+          f"{'with TSL' if old_tsl else 'without TSL'}", flush=True)
+    if old_tsl:
+        call("POST", api("a", "/logic"), {
+            "id": "tsl", "name": "TSL", "blocks": [
+                {"id": "t", "type": "tally", "index": 3},
+                {"id": "m", "type": "set-mute", "signal": "cam"},
+                {"id": "b", "type": "button"},
+                {"id": "o", "type": "tsl-out", "index": 7},
+                {"id": "n", "type": "not"},
+            ], "wires": [
+                {"from_block": "t", "from_port": "out", "to_block": "n", "to_port": "in"},
+                {"from_block": "n", "from_port": "out", "to_block": "m", "to_port": "in"},
+                {"from_block": "b", "from_port": "out", "to_block": "o", "to_port": "left"},
+            ]})
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.sendto(tsl_packet(3, 1, "Cam 3"), ("127.0.0.1", TSL_UDP))
+        udp.close()
+        wait("A's TSL lamp 3", lambda: call("GET", api("a", "/tally"))[1]["lamps"]["3"]["lh"] == 1, 5)
     time.sleep(1.5)
 
     b = mixer("b", env, {"LM_HANDOVER": "standby"})
@@ -241,6 +285,14 @@ def main():
     live = snap["snapshot"]["live"]
     check("the snapshot has the playing player",
           live["players"][0]["state"] == "playing" and live["players"][0]["clip"] == clip_id, live["players"][:1])
+    if old_tsl:
+        show = snap["snapshot"]["show"]
+        check("A's snapshot carries TSL: lamps, a tally index, TSL blocks, TSL settings",
+              "3" in live.get("tsl", {})
+              and any(s.get("tally_index") == 3 for s in show["mix"]["strips"])
+              and {b["type"] for b in show["mix"]["logic"][0]["blocks"]} >= {"tally", "tsl-out"}
+              and show["settings"].get("TSL_ENABLE") == "true",
+              live.get("tsl"))
     loaded = call("POST", api("b", "/handover/load"), snap["snapshot"])[1]
     check("state loaded without warnings", loaded["warnings"] == [], loaded["warnings"])
     wait("B ready", lambda: call("GET", api("b", "/handover"))[1]["ready"], 30)
@@ -264,6 +316,21 @@ def main():
 
     mix = call("GET", api("b", "/mix"))[1]
     check("B has A's show", {s["id"] for s in mix["strips"]} >= {"music", "jingle"})
+    if old_tsl:
+        g = mix["logic"][0]
+        check("B has A's show without TSL: no tally index, the TSL blocks and their wires gone, the rest kept",
+              all("tally_index" not in s for s in mix["strips"])
+              and [b["id"] for b in g["blocks"]] == ["m", "b", "n"]
+              and [(w["from_block"], w["to_block"]) for w in g["wires"]] == [("n", "m")],
+              (g["blocks"], g["wires"]))
+        cam = call("GET", api("b", "/strips/cam"))[1]
+        check("B: the strip keeps its AFV, without a tally", cam["afv"]["enabled"] and "tally_index" not in cam, cam)
+        tally = call("GET", api("b", "/tally"))[1]
+        check("B: no TSL in its tally status", "lamps" not in tally and "packets" not in tally, sorted(tally))
+        b_log = open(f"{ROOT}/b.log").read()
+        tsl_warnings = [l for l in b_log.splitlines()
+                        if "tsl" in l.lower() and ("warn" in l.lower() or "error" in l.lower())]
+        check("B ignored A's TSL settings and show without warnings", not tsl_warnings, tsl_warnings[:3])
     p1 = call("GET", api("b", "/players/pl-1"))[1]
     check("B's player 1 plays the clip", p1["state"] == "playing" and p1["clip"] == clip_id, p1)
 
@@ -322,6 +389,8 @@ def main():
     check("B takes control", code == 200)
     log = open(f"{ROOT}/a.log").read()
     check("A left the state and the flows to B", "leaving the state, the flows" in log)
+    status = call("GET", api("b", "/status"))[1]
+    check("B started with TSL_* set (ignored)", status.get("version") is not None, status.get("version"))
 
 
 if __name__ == "__main__":

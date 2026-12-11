@@ -58,13 +58,6 @@ pub const SETTINGS: &[Setting] = &[
     Setting { name: "MIXER_INPUT_DELAY_MARGIN_PCT", default: "20", description: "Also added: this share of the worst arrival lag above the read offset (a long tail gets more margin, a local input about MIXER_INPUT_DELAY_MARGIN_MS only)." },
     Setting { name: "MIXER_INPUT_DELAY_CONFIRM", default: "false", description: "true: an automatic delay change waits for operator confirmation instead of applying with a fade." },
     Setting { name: "WIDGET_FRAME_ANCESTORS", default: "'self'", description: "CSP frame-ancestors of the /widget pages; /widgets answers these origins with CORS." },
-    Setting { name: "TSL_ENABLE", default: "false", description: "Listen for TSL UMD 5.0 tally (audio-follows-video)." },
-    Setting { name: "TSL_UDP_PORT", default: "8910", description: "TSL UMD 5.0 over UDP." },
-    Setting { name: "TSL_TCP_PORT", default: "8911", description: "TSL UMD 5.0 over TCP (DLE/STX framing)." },
-    Setting { name: "TSL_SCREEN", default: "-1", description: "Only this TSL screen; -1 is every screen." },
-    Setting { name: "TSL_MAP", default: "empty", description: "display:index pairs, e.g. 0:1,1:2: the tally index a TSL display index drives; empty: the same number." },
-    Setting { name: "TSL_OUT_TARGET", default: "unset", description: "host:port that the logic editor's tsl-out blocks send TSL UMD 5.0 to over UDP. Unset: no TSL output." },
-    Setting { name: "TSL_OUT_SCREEN", default: "0", description: "TSL screen of the logic editor's TSL output, 0–65534." },
     Setting { name: "PREVIEW_PUBLISH_URL", default: "unset", description: "RTSP base URL of the shared MediaMTX. Unset: start a built-in MediaMTX and publish there." },
     Setting { name: "PREVIEW_PATH_PREFIX", default: "mxl-audio-mixer", description: "Path prefix of every stream: <prefix>/<monitor id>." },
     Setting { name: "PREVIEW_WHEP_URL", default: "unset", description: "Public base URL of WHEP and WHIP for the browser. Unset with the built-in MediaMTX: the page's host and MEDIAMTX_WHEP_PORT." },
@@ -157,16 +150,6 @@ pub struct Config {
     pub input_delay_margin_pct: f64,
     /// CSP source list for the widget pages.
     pub widget_frame_ancestors: String,
-    pub tsl_enable: bool,
-    pub tsl_udp_port: u16,
-    pub tsl_tcp_port: u16,
-    /// Only this TSL screen; `None`: every screen.
-    pub tsl_screen: Option<u16>,
-    /// TSL display index → tally index; empty: the same number.
-    pub tsl_map: BTreeMap<u16, u16>,
-    /// `host:port` of the logic editor's TSL output; `None`: off.
-    pub tsl_out_target: Option<String>,
-    pub tsl_out_screen: u16,
     /// RTSP base of the shared MediaMTX; `None`: the built-in one.
     pub preview_publish_url: Option<String>,
     pub preview_path_prefix: String,
@@ -197,6 +180,19 @@ pub const SAMPLE_RATE: u32 = 48_000;
 fn ms_to_samples(ms: f64) -> u32 {
     (ms * f64::from(SAMPLE_RATE) / 1000.0).round() as u32
 }
+
+/// Settings an older version read and this one ignores in `MIXER_CONFIG_FILE`
+/// (in the environment every unknown variable is): TSL is gone (1.7.3-lm.11,
+/// Livemotion fork; tally comes over IS-07).
+const REMOVED_SETTINGS: &[&str] = &[
+    "TSL_ENABLE",
+    "TSL_UDP_PORT",
+    "TSL_TCP_PORT",
+    "TSL_SCREEN",
+    "TSL_MAP",
+    "TSL_OUT_TARGET",
+    "TSL_OUT_SCREEN",
+];
 
 /// Read the settings from the process environment (and the file it names).
 pub fn from_env() -> Result<Config, ConfigError> {
@@ -232,6 +228,9 @@ fn read_file(path: &str) -> Result<HashMap<String, String>, ConfigError> {
         .ok_or_else(|| ConfigError("MIXER_CONFIG_FILE must hold a JSON object".into()))?;
     let mut out = HashMap::new();
     for (key, value) in object {
+        if REMOVED_SETTINGS.contains(&key.as_str()) {
+            continue;
+        }
         if !SETTINGS.iter().any(|s| s.name == key) {
             return err(format!("unknown setting {key} in MIXER_CONFIG_FILE"));
         }
@@ -585,33 +584,6 @@ impl Parser<'_> {
         {
             return err("WIDGET_FRAME_ANCESTORS must be a CSP source list, e.g. 'self' https://designer.example");
         }
-        let tsl_enable = self.boolean("TSL_ENABLE", false)?;
-        let tsl_udp_port: u16 = self.int("TSL_UDP_PORT", 8910, 1, 65535)?;
-        let tsl_tcp_port: u16 = self.int("TSL_TCP_PORT", 8911, 1, 65535)?;
-        if tsl_enable {
-            for p in [tsl_udp_port, tsl_tcp_port] {
-                if p == web_port || p == nmos_port {
-                    return err(format!("TSL port {p} is WEB_PORT or NMOS_PORT"));
-                }
-            }
-        }
-        let tsl_screen = match self.int::<i64>("TSL_SCREEN", -1, -1, 65535)? {
-            -1 => None,
-            s => Some(s as u16),
-        };
-        let tsl_map = match self.get("TSL_MAP") {
-            None => BTreeMap::new(),
-            Some((raw, _)) => parse_tsl_map(&raw)?,
-        };
-
-        let tsl_out_target = match self.get("TSL_OUT_TARGET") {
-            None => None,
-            Some((raw, _)) => Some(
-                parse_host_port(&raw).map_err(|e| ConfigError(format!("TSL_OUT_TARGET {e}")))?,
-            ),
-        };
-        let tsl_out_screen: u16 = self.int("TSL_OUT_SCREEN", 0, 0, 65534)?;
-
         let url = |name: &str, schemes: &[&str]| -> Result<Option<String>, ConfigError> {
             match self.get(name) {
                 None => Ok(None),
@@ -749,13 +721,6 @@ impl Parser<'_> {
             input_delay_margin_samples,
             input_delay_margin_pct,
             widget_frame_ancestors,
-            tsl_enable,
-            tsl_udp_port,
-            tsl_tcp_port,
-            tsl_screen,
-            tsl_map,
-            tsl_out_target,
-            tsl_out_screen,
             preview_publish_url,
             preview_path_prefix,
             preview_whep_url,
@@ -844,18 +809,6 @@ impl Config {
             ),
             "MIXER_INPUT_DELAY_MARGIN_PCT" => format!("{}", self.input_delay_margin_pct),
             "WIDGET_FRAME_ANCESTORS" => self.widget_frame_ancestors.clone(),
-            "TSL_ENABLE" => self.tsl_enable.to_string(),
-            "TSL_UDP_PORT" => self.tsl_udp_port.to_string(),
-            "TSL_TCP_PORT" => self.tsl_tcp_port.to_string(),
-            "TSL_SCREEN" => self.tsl_screen.map_or("-1".into(), |s| s.to_string()),
-            "TSL_MAP" => self
-                .tsl_map
-                .iter()
-                .map(|(d, i)| format!("{d}:{i}"))
-                .collect::<Vec<_>>()
-                .join(","),
-            "TSL_OUT_TARGET" => opt(self.tsl_out_target.clone()),
-            "TSL_OUT_SCREEN" => self.tsl_out_screen.to_string(),
             "PREVIEW_PUBLISH_URL" => opt(self.preview_publish_url.clone()),
             "PREVIEW_PATH_PREFIX" => self.preview_path_prefix.clone(),
             "PREVIEW_WHEP_URL" => opt(self.preview_whep_url.clone()),
@@ -981,50 +934,6 @@ fn check_link_peers(urls: &[String]) -> Result<(), ConfigError> {
     Ok(())
 }
 
-/// `host:port`: a DNS name or an IPv4 address (an IPv6 one in brackets) and a
-/// port 1–65535.
-fn parse_host_port(raw: &str) -> Result<String, String> {
-    let raw = raw.trim();
-    let bad = || format!("must be host:port, got {raw:?}");
-    let (host, port) = raw.rsplit_once(':').ok_or_else(bad)?;
-    let port_ok = port.parse::<u16>().is_ok_and(|p| p > 0);
-    let host_ok = if let Some(v6) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        v6.parse::<std::net::Ipv6Addr>().is_ok()
-    } else {
-        !host.is_empty()
-            && host.len() <= 253
-            && host.split('.').all(|l| {
-                !l.is_empty()
-                    && l.len() <= 63
-                    && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-    };
-    if port_ok && host_ok {
-        Ok(raw.to_string())
-    } else {
-        Err(bad())
-    }
-}
-
-/// `TSL_MAP`: comma-separated `display:index` pairs, both 0–65535, each display once.
-fn parse_tsl_map(raw: &str) -> Result<BTreeMap<u16, u16>, ConfigError> {
-    let mut map = BTreeMap::new();
-    for item in raw.split(',').map(str::trim).filter(|i| !i.is_empty()) {
-        let parsed = item.split_once(':').and_then(|(d, i)| {
-            Some((d.trim().parse::<u16>().ok()?, i.trim().parse::<u16>().ok()?))
-        });
-        let Some((display, index)) = parsed else {
-            return err(format!(
-                "TSL_MAP entries must look like display:index (0-65535), got {item}"
-            ));
-        };
-        if map.insert(display, index).is_some() {
-            return err(format!("TSL_MAP maps display {display} twice"));
-        }
-    }
-    Ok(map)
-}
-
 fn hostname() -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: the buffer is valid for its length.
@@ -1086,12 +995,6 @@ mod tests {
         assert_eq!(explicit, vec!["HOST_ID"]);
         assert_eq!(c.values.len(), SETTINGS.len());
         assert_eq!(c.widget_frame_ancestors, "'self'");
-        assert!(!c.tsl_enable);
-        assert_eq!(
-            (c.tsl_udp_port, c.tsl_tcp_port, c.tsl_screen),
-            (8910, 8911, None)
-        );
-        assert!(c.tsl_map.is_empty());
         assert_eq!(c.preview_publish_url, None);
         assert_eq!(c.preview_path_prefix, "mxl-audio-mixer");
         assert_eq!(
@@ -1131,47 +1034,39 @@ mod tests {
     }
 
     #[test]
-    fn widgets_and_tally() {
-        let c = load_vars(&[
-            ("WIDGET_FRAME_ANCESTORS", "'self' https://designer.example"),
-            ("TSL_ENABLE", "true"),
-            ("TSL_SCREEN", "3"),
-            ("TSL_MAP", "0:1, 1:2,7:7"),
-        ])
-        .unwrap();
+    fn widget_frame_ancestors() {
+        let c =
+            load_vars(&[("WIDGET_FRAME_ANCESTORS", "'self' https://designer.example")]).unwrap();
         assert_eq!(c.widget_frame_ancestors, "'self' https://designer.example");
-        assert_eq!(c.tsl_screen, Some(3));
-        assert_eq!(c.tsl_map, BTreeMap::from([(0, 1), (1, 2), (7, 7)]));
-        for (k, v) in [
-            ("WIDGET_FRAME_ANCESTORS", "'self'; script-src *"),
-            ("WIDGET_FRAME_ANCESTORS", "a, b"),
-            ("TSL_MAP", "0-1"),
-            ("TSL_MAP", "0:1,0:2"),
-            ("TSL_MAP", "70000:1"),
+        for v in ["'self'; script-src *", "a, b"] {
+            assert!(load_vars(&[("WIDGET_FRAME_ANCESTORS", v)]).is_err(), "{v}");
+        }
+    }
+
+    /// TSL is gone (1.7.3-lm.11): the TSL settings of an older instance, in the
+    /// environment or the settings file, are ignored, even invalid ones.
+    #[test]
+    fn removed_tsl_settings_are_ignored() {
+        let tsl = [
+            ("TSL_ENABLE", "true"),
+            ("TSL_UDP_PORT", "8190"),
+            ("TSL_TCP_PORT", "8911"),
             ("TSL_SCREEN", "-2"),
-        ] {
-            assert!(load_vars(&[(k, v)]).is_err(), "{k}={v}");
-        }
-        assert!(load_vars(&[("TSL_ENABLE", "true"), ("TSL_UDP_PORT", "8190")]).is_err());
-        let c = load_vars(&[
-            ("TSL_OUT_TARGET", "tally.example:8910"),
-            ("TSL_OUT_SCREEN", "2"),
-        ])
-        .unwrap();
-        assert_eq!(c.tsl_out_target.as_deref(), Some("tally.example:8910"));
-        assert_eq!(c.tsl_out_screen, 2);
-        assert_eq!(load_vars(&[]).unwrap().tsl_out_target, None);
-        assert!(load_vars(&[("TSL_OUT_TARGET", "[::1]:9000")]).is_ok());
-        for (k, v) in [
+            ("TSL_MAP", "0:1,0:2"),
             ("TSL_OUT_TARGET", "tally.example"),
-            ("TSL_OUT_TARGET", "tally.example:0"),
-            ("TSL_OUT_TARGET", ":8910"),
-            ("TSL_OUT_TARGET", "a b:8910"),
-            ("TSL_OUT_TARGET", "udp://x:8910"),
             ("TSL_OUT_SCREEN", "65535"),
-        ] {
-            assert!(load_vars(&[(k, v)]).is_err(), "{k}={v}");
-        }
+        ];
+        let c = load_vars(&tsl).unwrap();
+        assert!(c.values.iter().all(|(n, _, _)| !n.starts_with("TSL_")));
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("c.json");
+        std::fs::write(
+            &file,
+            r#"{"TSL_ENABLE": true, "TSL_UDP_PORT": 8910, "TSL_MAP": "0:1", "WEB_PORT": 8099}"#,
+        )
+        .unwrap();
+        let c = load_vars(&[("MIXER_CONFIG_FILE", file.to_str().unwrap())]).unwrap();
+        assert_eq!(c.web_port, 8099);
     }
 
     #[test]

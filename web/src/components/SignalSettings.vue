@@ -1,6 +1,7 @@
 <script setup>
-// A strip's or bus's own settings (§10.3, §12.1): name, colour, recall-safe, loudness; for strips the tally
-// index and audio-follows-video (open while the index is on air, at its depth otherwise, with fade times).
+// A strip's or bus's own settings (§10.3, §12.1): name, colour, recall-safe, loudness; for strips its tally
+// (the IS-07 tally of its input, Livemotion fork) and audio-follows-video (open while the tally is on air, at its
+// depth otherwise, with fade times).
 import { computed, ref, watch } from "vue";
 import Pot from "./Pot.vue";
 import DownmixPick from "./DownmixPick.vue";
@@ -12,10 +13,8 @@ const props = defineProps({ signal: { type: Object, required: true } });
 const s = computed(() => props.signal);
 const bus = computed(() => isBus(s.value.id));
 const tally = computed(() => tallyOf(s.value.id));
-const tslEnabled = computed(() => !!live.status?.tally?.enabled);
 // IS-07 (Livemotion fork): the strip follows its input's tally receivers while they are activated.
-const is07 = computed(() => tally.value?.tally_state?.path === "is07");
-const hasTally = computed(() => is07.value || (s.value.tally_index !== undefined && s.value.tally_index !== null));
+const hasTally = computed(() => tally.value?.tally_state?.path === "is07");
 
 const name = ref("");
 watch(
@@ -52,9 +51,6 @@ const AFV_DEFAULTS = { enabled: true, depth_db: "-inf", fade_in_ms: 100, fade_ou
 const afv = computed(() => s.value.afv || null);
 function setAfv(change) {
   set({ afv: { ...(afv.value || AFV_DEFAULTS), ...change } });
-}
-function setIndex(v) {
-  set({ tally_index: v === "" ? null : Math.max(0, Math.min(65535, Math.round(Number(v)))) });
 }
 const depth = computed(() => {
   const d = dbValue(afv.value?.depth_db);
@@ -102,17 +98,13 @@ const depth = computed(() => {
       </div>
       <template v-if="!bus">
         <div>
-          <label>Tally index (TSL)</label>
-          <input type="number" min="0" max="65535" :value="s.tally_index ?? ''" placeholder="none" aria-label="Tally index" @change="setIndex($event.target.value)" />
+          <label>Tally</label>
           <p class="note">
-            <template v-if="is07">
-              IS-07 tally of input {{ tally.input }} (TSL ignored):
+            <template v-if="hasTally">
+              IS-07 tally of input {{ tally.input }}:
               <span class="lamp" :class="{ c1: tally.on_air }"></span> on air · <span class="lamp" :class="{ c2: tally.preview }"></span> preview<template v-if="tally.tally_state.link === 'lost'"> · <b>tally lost</b>, last state held</template>
             </template>
-            <template v-else-if="!tslEnabled">TSL is off (TSL_ENABLE).</template>
-            <template v-else-if="tally">
-              <span class="lamp" :class="{ c1: tally.on_air }"></span> on air · <span class="lamp" :class="{ c2: tally.preview }"></span> preview
-            </template>
+            <template v-else>None: the strip follows the IS-07 tally of its input once that input's tally receivers are connected (NMOS).</template>
           </p>
         </div>
         <div>
@@ -120,7 +112,7 @@ const depth = computed(() => {
             <input type="checkbox" :checked="!!afv?.enabled" :disabled="!hasTally && !afv?.enabled" @change="setAfv({ enabled: $event.target.checked })" />
             Audio follows video
           </label>
-          <p v-if="!hasTally" class="note">Connect the input's IS-07 tally or set a tally index first.</p>
+          <p v-if="!hasTally" class="note">Connect the input's IS-07 tally first.</p>
           <p v-else-if="afv?.enabled" class="note">{{ tally?.afv_open ? "Open: the tally is on air." : "Closed: the tally is not on air." }}</p>
         </div>
         <template v-if="afv">

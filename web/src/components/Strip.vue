@@ -3,7 +3,7 @@
 // curve, nodes with gain reduction), sends, pan and width, mute, the fader and the meter. Buses have no
 // patch, trim or pan. Every change goes to the API; the strip follows the mix pushed back. `compact` (the
 // strip and fader-bank widgets) keeps the name, gain reduction, mute, fader and meter. The name shows the
-// tally of the strip's index: red on air, green on preview. A click on the name renames the strip (C1);
+// tally of the strip's input (IS-07): red on air, green on preview. A click on the name renames the strip (C1);
 // the gear opens its processing, the ⋮ menu routes it (C11), makes a bus a subgroup (C12) or deletes it
 // (C9).
 //
@@ -296,7 +296,7 @@ const fmtSend = (v) => (v <= -60 ? "−∞" : fmtSigned(v));
         </button>
         <span class="fmt"
           >{{ s.format }}<span v-if="bus && s.type && s.type !== 'main' && !(s.type === 'minus' && s.minus)" class="sub" :title="`type: ${s.type}`"> {{ { subgroup: "SUB", aux: "AUX", matrix: "MTX", minus: "N-1" }[s.type] }}</span><span v-if="bus && s.minus" class="minus" :title="`mix-minus: ${busName(s.minus.of)} without ${s.minus.without.map((w) => signalOf(w)?.name || w).join(', ')}`"> −{{ busName(s.minus.of) }}</span><span v-if="s.recall_safe" class="safe" title="recall-safe"> S</span
-          ><span v-if="tally?.afv" class="afv" :class="{ open: tally.afv_open }" :title="`audio follows video: ${tally.tally_state?.path === 'is07' ? `IS-07 tally of input ${tally.input}` : `tally ${tally.index}`}, ${tally.afv_open ? 'open' : 'closed'}`"> AFV</span
+          ><span v-if="tally?.afv" class="afv" :class="{ open: tally.afv_open }" :title="`audio follows video: IS-07 tally of input ${tally.input}, ${tally.afv_open ? 'open' : 'closed'}`"> AFV</span
           ><span v-if="tally?.tally_state?.link === 'lost'" class="tlost" title="tally lost: the IS-07 link is down; the last state is held"> LOST</span
           ><VadDot :signal="s.id" /></span
         >

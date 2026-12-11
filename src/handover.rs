@@ -14,7 +14,7 @@
 //!
 //! What is the mixer's: the snapshot a frozen mixer hands over (the show file
 //! of `GET /api/v1/config/export`, with its IS-05 connections, and the state
-//! beyond it: input delays, AFV positions, solos, TSL lamps, the players at a
+//! beyond it: input delays, AFV positions, solos, the players at a
 //! sample clock), loading it into a standby (the audio pool read again from
 //! disk), when something moves, registering.
 
@@ -46,9 +46,6 @@ pub struct Live {
     pub solo: BTreeMap<String, crate::mix::room::SoloKind>,
     #[serde(default)]
     pub listen_back: Option<crate::mix::room::Source>,
-    /// The TSL lamps by tally index (the TSL port is the running mixer's).
-    #[serde(default)]
-    pub tsl: BTreeMap<u16, crate::tally::Lamps>,
     /// The sample clock (a block's start) the players' positions apply at.
     #[serde(default)]
     pub players_index: u64,
@@ -269,6 +266,26 @@ mod tests {
         assert!(lm9_present(dir.path()));
         drop(f);
         assert!(!lm9_present(dir.path()));
+    }
+
+    /// 1.7.3-lm.10 hands over its TSL lamps (`live.tsl`); this version has no
+    /// TSL and ignores them.
+    #[test]
+    fn a_snapshot_of_lm10_with_tsl_lamps_loads() {
+        let v = serde_json::json!({
+            "version": "1.7.3-lm.10",
+            "block_samples": 96,
+            "show": {"version": 1},
+            "live": {
+                "delays": [0],
+                "afv": {"vox": 1.0},
+                "tsl": {"3": {"screen": 0, "display": 3, "lh": 1, "rh": 0, "text": 0,
+                              "label": "Cam 3", "age_s": 0.4}},
+            }
+        });
+        let s: Snapshot = serde_json::from_value(v).unwrap();
+        assert_eq!(s.live.afv.get("vox"), Some(&1.0));
+        assert!(serde_json::to_value(&s.live).unwrap().get("tsl").is_none());
     }
 
     #[test]

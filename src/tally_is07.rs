@@ -9,14 +9,16 @@
 //! - **Program** (on air) opens a strip with audio-follows-video, **Preview**
 //!   lights it green on the console.
 //! - **Link lost** (no message for 12 s, or the WebSocket fails): the last state
-//!   is held (D58, as for TSL) and shown as `link: "lost"`.
+//!   is held (D58) and shown as `link: "lost"`.
 //! - **Deactivated** (IS-05 `master_enable: false`): off, `link: "none"`.
 //! - **Re-activated to another source**: off until that source's state arrives
 //!   (no stale value).
 //!
 //! A strip follows the tally of its input (the first input its active input set
-//! reads) while one of that input's tally receivers is activated; its TSL
-//! `tally_index` is then ignored ([`Path`]).
+//! reads) while one of that input's tally receivers is activated ([`Path`]).
+//! This is the mixer's only tally: the TSL 5.0 receiver of upstream is not in
+//! the fork (1.7.3-lm.11); the stack takes TSL from outside and delivers it
+//! over IS-07.
 
 use std::collections::BTreeMap;
 use std::time::SystemTime;
@@ -27,7 +29,6 @@ use uuid::Uuid;
 
 use crate::mix::model::Strip;
 use crate::nmos::{tally_of_key, TallyKind};
-use crate::tally::Tally;
 
 /// Where a strip's tally comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -35,8 +36,6 @@ use crate::tally::Tally;
 pub enum Path {
     /// The IS-07 receivers of the strip's input (activated).
     Is07,
-    /// The TSL tally index of the strip (`tally_index`).
-    Tsl,
     /// No tally.
     None,
 }
@@ -185,7 +184,7 @@ impl Is07Tally {
     }
 
     /// True while one of `input`'s tally receivers is activated: the strips of
-    /// the input follow it, not TSL.
+    /// the input follow it.
     pub fn active(&self, input: usize) -> bool {
         self.inputs
             .get(&input)
@@ -225,29 +224,15 @@ pub fn strip_input(s: &Strip) -> Option<usize> {
 }
 
 /// The tally a strip follows and shows: its input's IS-07 tally while one of
-/// that input's tally receivers is activated (TSL is then ignored), else its TSL
-/// tally index, else none.
-pub fn strip_tally(s: &Strip, is07: &Is07Tally, tsl: &Tally) -> TallyState {
+/// that input's tally receivers is activated, else none.
+pub fn strip_tally(s: &Strip, is07: &Is07Tally) -> TallyState {
     // A player strip has no tally (D333).
     if s.reads_player() {
         return TallyState::NONE;
     }
-    if let Some(state) = strip_input(s).and_then(|i| is07.state(i)) {
-        return state;
-    }
-    match s.tally_index {
-        Some(i) => TallyState {
-            program: tsl.on_air(i),
-            preview: tsl.preview(i),
-            link: if tsl.seen(i) {
-                LinkState::Ok
-            } else {
-                LinkState::None
-            },
-            path: Path::Tsl,
-        },
-        None => TallyState::NONE,
-    }
+    strip_input(s)
+        .and_then(|i| is07.state(i))
+        .unwrap_or(TallyState::NONE)
 }
 
 /// The AFV gain of a strip with AFV on: 1 while its tally is on air (Program),
@@ -387,59 +372,42 @@ mod tests {
     }
 
     fn strip(input: usize) -> Strip {
-        let mut s: Strip = serde_json::from_value(serde_json::json!({
+        serde_json::from_value(serde_json::json!({
             "id": "vox", "name": "Vox", "format": "mono",
             "patch": [{"input": input, "channel": 1}],
             "trim_db": 0.0, "polarity": [false], "fader_db": 0.0, "mute": false,
             "pan": 0.0, "width": 1.0
         }))
-        .unwrap();
-        s.tally_index = Some(7);
-        s
-    }
-
-    fn tsl(lh: u8, rh: u8) -> Tally {
-        let env = Default::default();
-        let config = crate::config::load(&env).unwrap();
-        let mut t = Tally::default();
-        t.packet(&config, &crate::tally::encode(0, &[(7, lh, rh, "Cam 7")]));
-        t
+        .unwrap()
     }
 
     #[test]
-    fn is07_takes_precedence_over_tsl_while_activated() {
+    fn a_strip_follows_the_is07_tally_of_its_input() {
         let s = strip(2);
         let mut is07 = Is07Tally::default();
-        // No IS-07: the TSL index, on air.
-        let t = strip_tally(&s, &is07, &tsl(1, 0));
+        // No receiver activated: no tally.
+        assert_eq!(strip_tally(&s, &is07), TallyState::NONE);
+        // Input 2's Program receiver activated, off, then on.
+        is07.update("in-2-tally-program", &st(Link::Ok, Some(false), source(1)));
+        let t = strip_tally(&s, &is07);
         assert_eq!(
             (t.program, t.path, t.link),
-            (true, Path::Tsl, LinkState::Ok)
+            (false, Path::Is07, LinkState::Ok)
         );
-        assert_eq!(
-            strip_tally(&s, &is07, &Tally::default()).link,
-            LinkState::None
-        );
-        // Input 2's Program receiver activated, off: TSL on air is ignored.
-        is07.update("in-2-tally-program", &st(Link::Ok, Some(false), source(1)));
-        let t = strip_tally(&s, &is07, &tsl(1, 0));
-        assert_eq!((t.program, t.path), (false, Path::Is07));
+        is07.update("in-2-tally-program", &st(Link::Ok, Some(true), source(1)));
+        assert!(strip_tally(&s, &is07).program);
         // Preview only activated still makes IS-07 the path.
         let mut only_preview = Is07Tally::default();
         only_preview.update("in-2-tally-preview", &st(Link::Ok, Some(true), source(2)));
-        let t = strip_tally(&s, &only_preview, &tsl(1, 0));
+        let t = strip_tally(&s, &only_preview);
         assert_eq!((t.program, t.preview, t.path), (false, true, Path::Is07));
         // Another input's receivers do not touch this strip.
         let mut other = Is07Tally::default();
         other.update("in-3-tally-program", &st(Link::Ok, Some(true), source(1)));
-        assert_eq!(strip_tally(&s, &other, &tsl(0, 2)).path, Path::Tsl);
-        // Deactivated: back to TSL.
+        assert_eq!(strip_tally(&s, &other), TallyState::NONE);
+        // Deactivated: none.
         is07.update("in-2-tally-program", &SubscriptionState::default());
-        assert_eq!(strip_tally(&s, &is07, &tsl(1, 0)).path, Path::Tsl);
-        // Neither: none.
-        let mut bare = strip(2);
-        bare.tally_index = None;
-        assert_eq!(strip_tally(&bare, &is07, &tsl(1, 0)), TallyState::NONE);
+        assert_eq!(strip_tally(&s, &is07), TallyState::NONE);
     }
 
     #[test]
@@ -464,7 +432,7 @@ mod tests {
         let mut is07 = Is07Tally::default();
         is07.update("in-1-tally-program", &st(Link::Ok, Some(true), source(1)));
         is07.update("in-1-tally-program", &st(Link::Lost, None, source(1)));
-        let t = strip_tally(&s, &is07, &tsl(0, 0));
+        let t = strip_tally(&s, &is07);
         assert_eq!(
             (t.program, t.link, t.path),
             (true, LinkState::Lost, Path::Is07)

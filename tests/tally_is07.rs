@@ -2,7 +2,8 @@
 //! against the mixer's own NMOS node: an `nmos_events::EventSources` fake source,
 //! the input's tally receiver activated over IS-05 as the stack does (§4.2.1),
 //! the state arrives, AFV opens; the source goes away → link lost, the strip
-//! holds; deactivated → off, back to TSL.
+//! holds; deactivated → off, no tally (the mixer has no other: no TSL since
+//! 1.7.3-lm.11).
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -10,8 +11,7 @@ use std::time::Duration;
 use mxl_audio_mixer::inputs::InputConfig;
 use mxl_audio_mixer::mix::model::Strip;
 use mxl_audio_mixer::nmos::{self, TallyKind};
-use mxl_audio_mixer::tally::Tally;
-use mxl_audio_mixer::tally_is07::{afv_gain, strip_tally, Is07Tally, LinkState, Path};
+use mxl_audio_mixer::tally_is07::{afv_gain, strip_tally, Is07Tally, LinkState, Path, TallyState};
 use mxl_nmos::ResourceType;
 use nmos_events::{BooleanSource, ClientConfig, EventSources, EventsClient};
 use serde_json::{json, Value};
@@ -78,7 +78,7 @@ fn strip() -> Strip {
         "id": "vox", "name": "Vox", "format": "mono",
         "patch": [{"input": 2, "channel": 1}],
         "trim_db": 0.0, "polarity": [false], "fader_db": 0.0, "mute": false,
-        "pan": 0.0, "width": 1.0, "tally_index": 7,
+        "pan": 0.0, "width": 1.0,
         "afv": {"enabled": true, "depth_db": "-inf", "fade_in_ms": 0, "fade_out_ms": 0}
     }))
     .unwrap()
@@ -200,18 +200,12 @@ async fn activate_over_is05_state_arrives_afv_opens_lost_holds() {
     );
 
     let s = strip();
-    let mut tsl = Tally::default();
-    let tsl_config = mxl_audio_mixer::config::load(&HashMap::new()).unwrap();
-    tsl.packet(
-        &tsl_config,
-        &mxl_audio_mixer::tally::encode(0, &[(7, 1, 0, "")]),
-    );
     let mut tally = Is07Tally::default();
-    // Before: TSL index 7 on air opens the strip.
-    assert_eq!(strip_tally(&s, &tally, &tsl).path, Path::Tsl);
-    assert_eq!(afv_gain(&s, strip_tally(&s, &tally, &tsl)), Some(1.0));
+    // Before: no tally, the AFV strip is closed (at its depth).
+    assert_eq!(strip_tally(&s, &tally), TallyState::NONE);
+    assert_eq!(afv_gain(&s, strip_tally(&s, &tally)), Some(0.0));
 
-    // 1. Activate over IS-05: the state arrives (late join), IS-07 takes over.
+    // 1. Activate over IS-05: the state arrives (late join).
     let source_port = free_port();
     let source = fake_source(source_port, false).await;
     let staged = format!("{base}/x-nmos/connection/v1.2/single/receivers/{program_id}/staged");
@@ -226,8 +220,8 @@ async fn activate_over_is05_state_arrives_afv_opens_lost_holds() {
         t.state(2).is_some_and(|s| s.link == LinkState::Ok)
     })
     .await;
-    let t = strip_tally(&s, &tally, &tsl);
-    assert_eq!((t.program, t.path), (false, Path::Is07), "TSL is ignored");
+    let t = strip_tally(&s, &tally);
+    assert_eq!((t.program, t.path), (false, Path::Is07));
     assert_eq!(afv_gain(&s, t), Some(0.0), "closed: Program off");
 
     // 2. Program on: AFV opens.
@@ -236,7 +230,7 @@ async fn activate_over_is05_state_arrives_afv_opens_lost_holds() {
         t.state(2).is_some_and(|s| s.program)
     })
     .await;
-    assert_eq!(afv_gain(&s, strip_tally(&s, &tally, &tsl)), Some(1.0));
+    assert_eq!(afv_gain(&s, strip_tally(&s, &tally)), Some(1.0));
     assert!(tally.latency.count >= 1, "latency observed");
 
     // 4. The source goes away: link lost, the strip holds (D58).
@@ -246,7 +240,7 @@ async fn activate_over_is05_state_arrives_afv_opens_lost_holds() {
         t.state(2).is_some_and(|s| s.link == LinkState::Lost)
     })
     .await;
-    let t = strip_tally(&s, &tally, &tsl);
+    let t = strip_tally(&s, &tally);
     assert!(t.program, "held");
     assert_eq!(afv_gain(&s, t), Some(1.0));
     // It comes back with Program off: the new state.
@@ -257,7 +251,7 @@ async fn activate_over_is05_state_arrives_afv_opens_lost_holds() {
     })
     .await;
 
-    // 5. Deactivate: off, link none, back to TSL.
+    // 5. Deactivate: off, link none, no tally: closed.
     let r = http
         .patch(&staged)
         .json(&disconnect())
@@ -269,6 +263,7 @@ async fn activate_over_is05_state_arrives_afv_opens_lost_holds() {
         t.state(2).is_none()
     })
     .await;
-    assert_eq!(strip_tally(&s, &tally, &tsl).path, Path::Tsl);
+    assert_eq!(strip_tally(&s, &tally), TallyState::NONE);
+    assert_eq!(afv_gain(&s, strip_tally(&s, &tally)), Some(0.0));
     drop(source);
 }

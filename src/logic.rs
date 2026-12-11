@@ -5,7 +5,7 @@
 //! that remembers publishes the value it computed last tick, which is what lets
 //! a loop through one be deterministic.
 //!
-//! Value actions (mute, fader, VCA, parameter, PFL, talk, publish, TSL out)
+//! Value actions (mute, fader, VCA, parameter, PFL, talk, publish)
 //! follow their input: on the first tick and whenever it changes. Event
 //! actions (monitor source, loudness, recall, webhook, log) run when their
 //! input fires. An action whose input has no wire never runs. In dry run the
@@ -34,8 +34,6 @@ pub struct Readings<'a> {
     pub mix: &'a Mix,
     pub speech: &'a BTreeMap<String, bool>,
     pub level_db: &'a BTreeMap<String, f64>,
-    /// Tally indexes whose left lamp is on. Empty before any tally.
-    pub on_air: &'a BTreeSet<u16>,
     /// UTC minute of the day, 0..1440.
     pub minute_of_day: u16,
     /// Signals in PFL.
@@ -51,7 +49,6 @@ pub struct Readings<'a> {
 
 static NO_BOOLS: BTreeMap<String, bool> = BTreeMap::new();
 static NO_LEVELS: BTreeMap<String, f64> = BTreeMap::new();
-static NO_INDEXES: BTreeSet<u16> = BTreeSet::new();
 static NO_STRINGS: BTreeSet<String> = BTreeSet::new();
 static NO_LOUDNESS: BTreeMap<String, LoudnessValues> = BTreeMap::new();
 
@@ -62,7 +59,6 @@ impl<'a> Readings<'a> {
             mix,
             speech: &NO_BOOLS,
             level_db: &NO_LEVELS,
-            on_air: &NO_INDEXES,
             minute_of_day: 0,
             pfl: &NO_STRINGS,
             loudness: &NO_LOUDNESS,
@@ -218,12 +214,6 @@ pub enum Act {
     Webhook {
         url: String,
     },
-    Tsl {
-        index: u16,
-        left: bool,
-        right: bool,
-        label: String,
-    },
     Log {
         text: String,
     },
@@ -281,16 +271,6 @@ impl Act {
             Self::Loudness { signal, action } => format!("loudness {signal} {}", action.name()),
             Self::Recall { snapshot } => format!("recall {snapshot}"),
             Self::Webhook { url } => format!("webhook {}", crate::control::redact_url(url)),
-            Self::Tsl {
-                index,
-                left,
-                right,
-                label,
-            } => format!(
-                "TSL {index} left {} right {} {label:?}",
-                on_off(*left),
-                on_off(*right)
-            ),
             Self::Log { text } => format!("log {text}"),
         }
     }
@@ -321,7 +301,6 @@ pub struct Recent {
 enum Applied {
     Bool(bool),
     Num(f64),
-    Tsl(bool, bool, String),
 }
 
 /// A block's memory, kept by block id across recompiles.
@@ -347,12 +326,11 @@ struct State {
 }
 
 /// Fewest ticks between two runs of one action block (D173): value actions
-/// 20 ms, TSL 50 ms, webhooks 100 ms. A value held back is the newest one
+/// 20 ms, webhooks 100 ms. A value held back is the newest one
 /// when the block may run again.
 fn min_ticks(kind: &BlockKind) -> u64 {
     match kind {
         BlockKind::Webhook { .. } => 10,
-        BlockKind::TslOut { .. } => 5,
         BlockKind::SetMute { .. }
         | BlockKind::SetInput { .. }
         | BlockKind::SetFader { .. }
@@ -651,7 +629,6 @@ impl Run {
                 });
                 Value::Num(v)
             }
-            BlockKind::Tally { index } => b(r.on_air.contains(index)),
             BlockKind::Schedule {
                 start_minute,
                 end_minute,
@@ -741,33 +718,6 @@ impl Run {
         let ready = self.states[i]
             .last_run
             .is_none_or(|t| tick >= t + min_ticks(kind));
-        if let BlockKind::TslOut { index } = kind {
-            // No index chosen yet: it never acts (D164).
-            let Some(index) = index else {
-                return Value::Bool(false);
-            };
-            if !(0..3).any(|k| self.wired(i, k)) {
-                return Value::Bool(false);
-            }
-            let left = self.read(i, 0).truthy();
-            let right = self.read(i, 1).truthy();
-            let label = self.read(i, 2).text();
-            let now = Applied::Tsl(left, right, label.clone());
-            if ready && self.states[i].applied.as_ref() != Some(&now) {
-                self.states[i].applied = Some(now);
-                self.states[i].last_run = Some(tick);
-                acts.push((
-                    id.to_string(),
-                    Act::Tsl {
-                        index: *index,
-                        left,
-                        right,
-                        label,
-                    },
-                ));
-            }
-            return Value::Bool(left);
-        }
         if !self.wired(i, 0) || kind.target_unset() {
             // No input, or no target chosen yet: it never acts (D164).
             return Value::default_of(self.plan.blocks[i].ports.inputs[0].ty);

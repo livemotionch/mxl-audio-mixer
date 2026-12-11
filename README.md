@@ -9,6 +9,15 @@
 > choice per send (lm-mxl-stack `docs/audio-follows-video.md`). Releases are
 > tagged `vX.Y.Z-lm.N` and published as `ghcr.io/livemotionch/mxl-audio-mixer:X.Y.Z-lm.N`;
 > everything else is upstream's. The changes are offered upstream.
+>
+> **Removed in the fork: TSL** (1.7.3-lm.11). The fork has no TSL UMD 5.0 receiver
+> (`TSL_ENABLE`, `TSL_UDP_PORT`, `TSL_TCP_PORT`, `TSL_SCREEN`, `TSL_MAP`), no strip
+> `tally_index`, no logic `tally` and `tsl-out` blocks and no TSL output
+> (`TSL_OUT_TARGET`, `TSL_OUT_SCREEN`): its only tally is IS-07; the stack takes TSL
+> from outside and delivers it over IS-07. `TSL_*` settings of an older instance
+> are ignored, and a show, export or handover of 1.7.3-lm.10 or older loads
+> without its TSL parts (D352). This diverges from upstream on purpose: upstream
+> changes to the TSL code are not merged.
 
 A broadcast audio engine on MXL, in Rust: a freely routable audio matrix, channel
 strips, broadcast DSP, loudness, a control room, VCAs and master/slave operation.
@@ -35,7 +44,7 @@ peak, peak hold, true peak, RMS, PPM, correlation, gain-reduction and loudness
 (BS.1770-4 / R 128) meters and an analyser; snapshots, layouts and the show
 history; the web UI (console, processing editor, routing matrix, snapshots,
 metering) with live updates over a WebSocket; widgets for operator screens
-(`strip`, `fader-bank`, `loudness`, `monitor`, `talkback`, `vca`); tally (TSL UMD 5.0) and
+(`strip`, `fader-bank`, `loudness`, `monitor`, `talkback`, `vca`); tally (IS-07) and
 audio-follows-video; the control room (monitors, PFL/AFL, solo-in-place, MXL
 monitor outputs, oscillator); talkback and browser monitoring; VCAs, mute groups,
 N-1 and group operations; voice detection, auto-level, auto-mix and ducking;
@@ -180,8 +189,7 @@ row selects it in the graph. A new graph starts in
 dry run, and the toolbar shows LIVE, DRY RUN or OFF; undo never changes that. A
 new block gets no target by itself (amber until one is chosen: an action without
 one never acts, an input without one reads off, 0 or the floor; a webhook without
-a URL, a `tsl-out` without an index too; two `tsl-out` blocks of the show on one
-index are marked amber, as they would write one display). In a live graph,
+a URL too). In a live graph,
 paste, group, ungroup, undo and redo ask first when they make actions or blocks
 that remember: those actions act at once, and re-made blocks start empty),
 **Snapshots** (take, recall with filters, recall-safe, crossfade; layouts; show
@@ -278,10 +286,10 @@ restart (the controller activates them again).
 
 A strip follows **the tally of its input** (the first input its active input set
 reads, B5) while one of that input's tally receivers is activated: Program is on
-air (AFV opens), Preview lights it green. Its `tally_index` (TSL) is then
-ignored; deactivated, the strip follows its TSL index again. A *lost* link (no
+air (AFV opens), Preview lights it green; with neither activated it has no tally.
+This is the fork's only tally (no TSL, D352). A *lost* link (no
 message for 12 s, or the WebSocket fails; reconnects with a back-off of 1–5 s)
-holds the last state, as TSL does (D58), and is shown (`link: "lost"`, "LOST" on
+holds the last state (D58), and is shown (`link: "lost"`, "LOST" on
 the strip, the NMOS tab). Re-activated to another source, the strip is off until
 that source's state arrives. To make a strip follow another picture (a mic
 following a camera), connect its input's tally receivers to that Source.
@@ -290,29 +298,15 @@ following a camera), connect its input's tally receivers to that Source.
 `tally_state` and per input with an activated receiver its `tally_state`:
 
 ```json
-{"strips": {"vox": {"index": 3, "input": 1, "on_air": true, "preview": false,
+{"strips": {"vox": {"input": 1, "on_air": true, "preview": false,
                     "afv": true, "afv_open": true,
                     "tally_state": {"program": true, "preview": false, "link": "ok", "path": "is07"}}},
  "inputs": {"1": {"tally_state": {"program": true, "preview": false, "link": "ok", "path": "is07"}}}}
 ```
 
-`path` is `is07`, `tsl` (the strip's `tally_index`; `link` `ok` once that index
-was received, else `none`) or `none`. `on_air`/`preview` are the tally the strip
-acts on. The metric `mxl_audio_mixer_tally_latency_seconds` (histogram) is
+`path` is `is07` or `none`. `on_air`/`preview` are the tally the strip acts on;
+the console lights a strip red on air and green on preview. The metric `mxl_audio_mixer_tally_latency_seconds` (histogram) is
 receipt − `creation_timestamp` of every IS-07 state received.
-
-### TSL UMD 5.0
-
-With `TSL_ENABLE=true` the mixer receives TSL UMD 5.0 from the platform's tally
-calculator on `TSL_UDP_PORT` and `TSL_TCP_PORT` (TCP with DLE/STX framing; UTF-16
-labels), as mxl-multiviewer and mxl-webrtc-monitor do. Messages of `TSL_SCREEN`
-(−1: every screen) set the lamps of a tally index: `TSL_MAP` maps display indexes
-to tally indexes (empty: the same number; with a map, unmapped displays are
-ignored). LH lit is on air, RH lit is on preview.
-
-A strip follows a tally index (`tally_index`). The console lights a strip red on
-air and green on preview (from IS-07 or TSL, as above). `GET /api/v1/tally` lists the
-lamps, the strips and the IS-07 inputs.
 
 ### Audio-follows-video
 
@@ -496,7 +490,7 @@ starts next to the running one with `LM_HANDOVER=standby` (the same
 `NMOS_SEED`, output domain and `MIXER_STATE_DIR`, ports of its own), opens the
 same output flows (MXL allows several writers on a flow), reads its inputs and
 mixes every block, but writes nothing, does not register in NMOS, does not
-write its state files, sends no TSL and no webhook, takes no remote link and
+write its state files, sends no webhook, takes no remote link and
 answers 503 to every change. The orchestrator freezes the running mixer
 (`POST /api/v1/handover/freeze`), loads its state into the standby, waits until
 the standby is ready, and both switch at a block: the old one writes the blocks
@@ -514,10 +508,11 @@ below it, the new one from it on.
   mix, IS-05 connections) and what runs beyond it: every input's extra delay
   (the automatic delay holds still while a handover runs, so the outputs' index
   does not move), the AFV positions (taken over at once, not faded to), the
-  solos and listen-back, the TSL lamps, and the players at a sample clock (a
+  solos and listen-back, and the players at a sample clock (a
   playing one plays on in the standby where the old one's is at each block,
   loops included; a paused or stopped one waits at its position). The standby
-  reads the audio pool from disk again.
+  reads the audio pool from disk again. A 1.7.3-lm.10 mixer's snapshot also
+  carries TSL lamps, and its show may have TSL parts: they are ignored (D352).
 - **Ready** once every input the old mixer read is read, the delays are
   applied, the plan is swapped and every output's index matches the old
   mixer's. The standby mixes every block meanwhile (fades, ramps and filters
@@ -529,8 +524,8 @@ below it, the new one from it on.
 - A standby with no other mixer on its flows or state directory (a flow
   written by another process, or mxl-handover's presence lock
   `MIXER_STATE_DIR/.mxl-handover.lock` held by one, which every mixer holds
-  for its whole run) starts active. A mixer that handed over leaves the state files, the output
-  domain and the TSL lamps to the new one when it stops, and deregisters from
+  for its whole run) starts active. A mixer that handed over leaves the state files and the output
+  domain to the new one when it stops, and deregisters from
   NMOS; the new one registers on `POST /api/v1/handover/register`.
 
 ## Listening in the browser
@@ -697,13 +692,6 @@ token.
 | `MIXER_INPUT_DELAY_MARGIN_PCT` | 20 | Also added: this share of the worst arrival lag above the read offset (a long tail gets more margin, a local input about MIXER_INPUT_DELAY_MARGIN_MS only). |
 | `MIXER_INPUT_DELAY_CONFIRM` | false | true: an automatic delay change waits for operator confirmation instead of applying with a fade. |
 | `WIDGET_FRAME_ANCESTORS` | 'self' | CSP frame-ancestors of the /widget pages; /widgets answers these origins with CORS. |
-| `TSL_ENABLE` | false | Listen for TSL UMD 5.0 tally (audio-follows-video). |
-| `TSL_UDP_PORT` | 8910 | TSL UMD 5.0 over UDP. |
-| `TSL_TCP_PORT` | 8911 | TSL UMD 5.0 over TCP (DLE/STX framing). |
-| `TSL_SCREEN` | -1 | Only this TSL screen; -1 is every screen. |
-| `TSL_MAP` | empty | display:index pairs, e.g. 0:1,1:2: the tally index a TSL display index drives; empty: the same number. |
-| `TSL_OUT_TARGET` | unset | host:port that the logic editor's tsl-out blocks send TSL UMD 5.0 to over UDP. Unset: no TSL output. |
-| `TSL_OUT_SCREEN` | 0 | TSL screen of the logic editor's TSL output, 0–65534. |
 | `PREVIEW_PUBLISH_URL` | unset | RTSP base URL of the shared MediaMTX. Unset: start a built-in MediaMTX and publish there. |
 | `PREVIEW_PATH_PREFIX` | mxl-audio-mixer | Path prefix of every stream: <prefix>/<monitor id>. |
 | `PREVIEW_WHEP_URL` | unset | Public base URL of WHEP and WHIP for the browser. Unset with the built-in MediaMTX: the page's host and MEDIAMTX_WHEP_PORT. |
@@ -1010,8 +998,8 @@ an id gets `strip-<n>` or `bus-<n>`.
 - **Mix settings:** `pan_law_db` 0, −3 (default), −4.5, −6; `mono_sum_db` −3
   (default) or −6; `loudness_target_lufs` (−23) and `loudness_tolerance_lu` (1);
   `downmixes`, `downmix_set` (above).
-- **Tally:** `tally_index` and `afv` on strips (below, "Tally and
-  audio-follows-video").
+- **Tally:** `afv` on strips (below, "Tally and audio-follows-video"); the tally
+  itself comes over IS-07, not from the show.
 - **Console:** `colour` (`#rrggbb`), `recall_safe`, `solo_safe` and `mute_safe`
   on strips and buses;
   `layouts` (the console's custom views; a page is a bank): `[{"name", "pages": [{"name", "signals": [ids]}]}]`; `null` in `signals` (or a text
@@ -1324,7 +1312,7 @@ those publish last tick's value.
   /api/v1/logic/<graph>/trigger/<block>`), `mute`, `pfl`, `fader` (the position in
   dB; into an on/off input it is on from `threshold_db`, default 0 dB), `vad`, `level`,
   `above` (a peak level with hysteresis), `loudness` (momentary, short-term,
-  integrated, range or true peak), `tally` (on air), `schedule` (UTC time of
+  integrated, range or true peak), `schedule` (UTC time of
   day), `nmos-receiver` and `nmos-sender` (active), `link` (a remote-link peer is
   up);
 - logic: `and`, `or`, `xor`, `not`, `compare` (`gt`, `lt`, `eq`, `ge`, `le`, `ne`),
@@ -1339,13 +1327,12 @@ those publish last tick's value.
   `set-monitor` (a monitor's source), `set-route` (while on, virtual output
   `output` (its id: key or slot number) takes input `input` straight through; off clears it if it still has
   that input; both `null` until chosen), `loudness-control` (start, stop, reset),
-  `recall` (a snapshot), `webhook` (POST `{"graph", "block", "value"}`), `tsl-out`
-  (TSL UMD 5.0 to `TSL_OUT_TARGET`: left lamp red, right lamp green, a label; the
-  `index` is `null` until chosen; on
-  every change and every second), `log` (a log line and a `logic` message on the
-  events WebSocket).
+  `recall` (a snapshot), `webhook` (POST `{"graph", "block", "value"}`), `log` (a
+  log line and a `logic` message on the events WebSocket). The fork has no `tally`
+  and `tsl-out` blocks (no TSL, D352): the API refuses them, and a show that has
+  them loads without them and their wires.
 
-Value actions (mute, faders, parameters, PFL, talk, publish, TSL) follow their
+Value actions (mute, faders, parameters, PFL, talk, publish) follow their
 input from the first tick on; event actions run when their input fires. An
 action whose input has no wire never runs, also through an unconnected macro
 input (a logic block in between is a source of its own: an unconnected macro
@@ -1353,14 +1340,13 @@ input into `not` into `set-mute` still mutes, as an unwired `not` would at the
 top level), and neither does one whose target is still empty (`""`: listed in the
 graph's `warnings`, "choose a target"). Actions are the same changes the API makes, ramped and clamped the same
 way; NaN is no change, +∞ is a fader's maximum. Each action block runs at most
-every 20 ms (TSL 50 ms, a webhook 100 ms, changes that rewire the plan 250 ms;
+every 20 ms (a webhook 100 ms, changes that rewire the plan 250 ms;
 the newest value wins); at most 8 webhook posts run at once. A block keeps its
 state over an edit only while its type and parameters stay the same: an action
 moved to another target acts on it at once, the old target stays as it is.
 `edge`, timers and converted events never fire on the first tick or on a
 re-wired input. Disabling and enabling a graph, or a restart, resets toggles,
-latches and counters, and value actions apply their input again. A `tsl-out`
-index that goes away is switched off once.
+latches and counters, and value actions apply their input again.
 
 **Macros** (`/api/v1/logic-macros`, saved in the show as `logic_macros`) are
 sub-graphs used as a `macro` block: their `macro-in` and `macro-out` blocks are
@@ -1383,8 +1369,6 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | --- | --- | --- |
 | `WEB_PORT` | 8190 | web UI, API, events WebSocket, probes, metrics |
 | `NMOS_PORT` | 3342 | IS-04 Node API, IS-05 Connection API (3343 is reserved for IS-07 events, not opened: the IS-07 tally receivers only connect out, to the `connection_uri` they are activated with) |
-| `TSL_UDP_PORT` (udp) | 8910 | TSL UMD 5.0 tally, only with `TSL_ENABLE=true` |
-| `TSL_TCP_PORT` (tcp) | 8911 | TSL UMD 5.0 tally (DLE/STX framing), only with `TSL_ENABLE=true` |
 | `MEDIAMTX_RTSP_PORT` | 8954 | the built-in MediaMTX's RTSP, on 127.0.0.1 (without `PREVIEW_PUBLISH_URL`) |
 | `MEDIAMTX_WHEP_PORT` | 8599 | the built-in MediaMTX's WHEP (without `PREVIEW_PUBLISH_URL`) |
 | `MEDIAMTX_ICE_UDP_PORT` (udp) | 8199 | the built-in MediaMTX's WebRTC media (without `PREVIEW_PUBLISH_URL`) |
@@ -1392,7 +1376,7 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | Exit code | Meaning |
 | --- | --- |
 | 0 | stopped by Ctrl-C |
-| 75 | a port cannot be bound (TSL ports with `TSL_ENABLE=true`, the built-in MediaMTX's ports without `PREVIEW_PUBLISH_URL`), libmxl cannot be loaded, or the DSP thread cannot start. Every port is checked before the output domain is created, and a failed start removes a domain it created. |
+| 75 | a port cannot be bound (the built-in MediaMTX's ports without `PREVIEW_PUBLISH_URL`), libmxl cannot be loaded, or the DSP thread cannot start. Every port is checked before the output domain is created, and a failed start removes a domain it created. |
 | 78 | invalid configuration: an invalid setting, `MXL_DOMAIN_SCAN_PATH` missing or not a directory, `MXL_OUTPUT_DOMAIN_DIR` not directly below it, `MIXER_STATE_DIR` not writable, an unreadable `domain_def.json` |
 | 143 | SIGTERM: media stopped, MXL released, node deregistered, own domain removed with `MXL_CLEANUP_ON_EXIT=true`, within `SHUTDOWN_TIMEOUT_S` |
 
@@ -1414,7 +1398,7 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | `GET /api/v1/mix` | the whole mix |
 | `GET`, `PATCH /api/v1/mix/settings` | `{"pan_law_db": …, "mono_sum_db": …, "loudness_target_lufs": …, "loudness_tolerance_lu": …, "downmixes": …, "downmix_set": …}` (GET also shows the stored parametric `downmix`) |
 | `GET`, `POST /api/v1/strips` | list (with `patch_state`), create (`format` required) |
-| `GET`, `PATCH`, `DELETE /api/v1/strips/<id>` | any strip field (`tally_index`, `afv` and `meter_tap` take `null` to clear; `surround` and `members` take `[]`), `ramp_ms`; a `format` change keeps the chain and sends (above; answer `warnings`); GET adds `chain_warnings`; delete removes its sends and references (above, "Mute groups") |
+| `GET`, `PATCH`, `DELETE /api/v1/strips/<id>` | any strip field (`afv` and `meter_tap` take `null` to clear; `surround` and `members` take `[]`), `ramp_ms`; a `format` change keeps the chain and sends (above; answer `warnings`); GET adds `chain_warnings`; delete removes its sends and references (above, "Mute groups") |
 | `GET`, `POST /api/v1/buses` | list, create (`format` required) |
 | `GET`, `PATCH`, `DELETE /api/v1/buses/<id>` | `name`, `format` (as strips), `fader_db`, `mute`, `chain`, `loudness`, `compensate`, `colour` (`""` clears it), `recall_safe`, `type` (`main`, `subgroup`, `aux`, `matrix`, `minus`), `subgroup`, `downmix_set` (`null`: the default preset), `meter_tap` (`null`: its output), `ramp_ms`; GET adds `chain_warnings`; delete removes its sends and output |
 | `GET /api/v1/sends` | every send |
@@ -1482,7 +1466,7 @@ its `graph` or `macro`, `block`, `port`, `wire` and `message`.
 | `GET`, `PUT /api/v1/carts` | `{"pages": [{"id", "name", "player", "keys": [{"clip", "player"} \| null, …]}]}`; PUT replaces all (400 unknown clip or player) |
 | `POST /api/v1/carts/<page>/keys/<index>/play` | play the key on its player (load and play; stop if it plays that clip): the player |
 | `GET`, `PUT /api/v1/afv` | `{"transition_ms": n \| null}`: the mix's AFV transition time, 0–10 000 ms, `null` unset (Livemotion fork; above, "Audio-follows-video") |
-| `GET /api/v1/tally` | the TSL settings, packets, every tally index's lamps (screen, display, LH, RH, label, age), the strips with a tally (index, input, on air, preview, AFV open, `tally_state`) and the inputs with an activated IS-07 tally receiver (`tally_state`) |
+| `GET /api/v1/tally` | the strips with a tally (input, on air, preview, AFV, AFV open, `tally_state`) and the inputs with an activated IS-07 tally receiver (`tally_state`) |
 | `GET /api/v1/inputs`, `GET /api/v1/inputs/<n>` | state (`unrouted`, `waiting`, `running`, `stalled`), flow, channels, delays, arrival lag, late/missing samples, re-opens; `sender_id` (from the IS-05 activation) and `connected_label`: the name of what is connected (the IS-04 sender label from the Query API v1.3, else the MXL flow's label; looked up off the control path when the route changes and every minute; a Query API that does not answer is retried with a backoff of 5 s to 1 min, meanwhile the last sender label stays) |
 | `PATCH /api/v1/inputs/<n>` | `{"label": …, "extra_delay": "auto" \| ms}`; `label` is the input's alias (`""`: back to "Input n"): strips that read only this input and still have the old alias as name take a new one |
 | `PUT /api/v1/inputs/<n>/route` | `{"flow_id", "domain_id", "sender_id"?}` or `{"flow_id": null}`: routes (or disconnects) the input through its own IS-05 receiver |
@@ -1529,7 +1513,7 @@ the control engine did not get), `signals`,
 `output_write_delay_ms{output}` (the read offset a reader of the output needs at least),
 `virtual_output_routed{slot,output,label}` (`output`: key or slot; 1 with a source, 0 silent), `loudness_lufs{signal,window}` (window
 `momentary`, `short-term`, `integrated`), `true_peak_dbtp{signal}`,
-`timing_trusted`, `tally_packets_total`, `tally_latency_seconds` (histogram: IS-07 receipt − `creation_timestamp`), `vad_active{signal}`, `preview_state{path}` (0 idle, 1
+`timing_trusted`, `tally_latency_seconds` (histogram: IS-07 receipt − `creation_timestamp`), `vad_active{signal}`, `preview_state{path}` (0 idle, 1
 connecting, 2 publishing), `preview_readers{path}`, `preview_child_restarts_total`,
 and per input: `input_state`,
 `input_lag_ms`, `input_arrival_lag_ms` (quantiles 0.5, 0.99, 0.999),
@@ -1588,8 +1572,8 @@ routed through the API and its connected name),
 `tests/integration/room.sh` (a published monitor sample-exact with level, dim,
 cut, checks and the mute and solo of single channels; PFL on personal monitors
 that follow solo or not; PFL, AFL, interlock, solo-in-place; an input source; the
-oscillator with pink noise and a sweep), `tests/integration/tally.sh` (per-send AFV: a post-pan send set to `ignore` open and a pre-fader send set to `follow` closed through MXL; the transition time's API and speed; IS-07 with is07-kit: activation over IS-05, precedence over TSL, AFV open sample-exact, a lost link held, deactivation; TSL over UDP and TCP, screen filter, AFV open and
-closed sample-exact, its fade), `tests/integration/widgets.sh` (the widget contract
+oscillator with pink noise and a sweep), `tests/integration/tally.sh` (IS-07 with is07-kit: activation over IS-05, AFV open on Program and
+closed on Preview only sample-exact, its fade, a lost link held, deactivation; per-send AFV: a post-pan send set to `ignore` open and a pre-fader send set to `follow` closed through MXL; the transition time's API and speed; `TSL_*` of an older instance ignored), `tests/integration/widgets.sh` (the widget contract
 and a framing check in headless Chrome from an allowed and a refused origin),
 `tests/integration/preview.sh` (MediaMTX built in and shared, monitors played over
 WHEP in headless Chrome, the latency, on-demand streams, the child restarted,
@@ -1597,7 +1581,7 @@ personal monitors), `tests/integration/n1.sh` (N-1 per participant and of a
 selection by correlation, a mix-minus following its bus without a plan swap, link
 and unlink sample-exact, a group), `tests/integration/vca.sh` (VCAs sample-exact: offsets,
 nesting, VCA mute, VCA PFL, a mute group with a mute-safe strip, a snapshot of the
-VCAs, a cycle refused, no plan swap), `tests/integration/handover.py` (an update without interruption: two mixer processes on real MXL flows, every sample of a published bus and of a looping player's bus read across the handover: the input ramp at one index shift exactly, the clip played on one position per sample; standby, busy, freeze, register),
+VCAs, a cycle refused, no plan swap), `tests/integration/handover.py` (an update without interruption: two mixer processes on real MXL flows, every sample of a published bus and of a looping player's bus read across the handover: the input ramp at one index shift exactly, the clip played on one position per sample; standby, busy, freeze, register; from 1.7.3-lm.10 with `MIXER_BIN_A`: its TSL lamps, tally index and TSL blocks dropped without warnings),
 `tests/integration/talkback.sh` (talkback into an IFB bus
 sample-exact: interrupt, priority, mix, the control room's talkback dim, a
 momentary talk that ends, listen-back, a strip on a talkback mic; a browser's
@@ -1611,7 +1595,7 @@ the in-ears; a second master, a connection without hello and an oversized
 message refused; a hung master and a hung far side dropped within 5 s and
 reconnected, takeover deny meanwhile), `tests/integration/logic.sh` (logic
 graphs end to end: an HTTP trigger mutes a strip, a soft key ramps its fader
-sample-exact, publishes a bus, sends TSL to a UDP listener and posts a webhook, a
+sample-exact, publishes a bus and posts a webhook, TSL blocks refused, a
 log line on the events WebSocket, dry run, a macro written in a batch, a type
 error and a stale revision refused, a logic unpublish and an API publish in the same
 fade both kept, `mix.json` coalesced and written at SIGTERM), `tests/perf/section16.sh` (the

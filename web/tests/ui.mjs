@@ -187,36 +187,32 @@ try {
   if (!(await page.getByRole("button", { name: "Previous strip or bus" }).isDisabled())) throw new Error("previous enabled on the first strip");
   pass("processing: next by its arrow, previous by [, the first has no previous");
 
-  // Tally and AFV: index 5 in the strip settings, AFV on, then index 5 on air over TSL (UDP).
-  await page.getByLabel("Tally index").fill("5");
-  await page.getByLabel("Tally index").press("Tab");
-  await until("vox tally index 5", async () => (await api("/api/v1/strips/vox")).tally_index === 5);
-  await page.getByLabel("Audio follows video").check();
-  await until("vox AFV on", async () => (await api("/api/v1/strips/vox")).afv?.enabled === true);
-  const { createSocket } = await import("node:dgram");
-  // TSL 5.0: PBC, version, flags (unicode), screen; then index, control (LH red, brightness 3), label.
-  const label = Buffer.from("Cam 5", "utf16le");
-  const packet = Buffer.alloc(12 + label.length);
-  packet.writeUInt16LE(packet.length - 2, 0);
-  packet.writeUInt8(0, 2);
-  packet.writeUInt8(1, 3);
-  packet.writeUInt16LE(0, 4);
-  packet.writeUInt16LE(5, 6);
-  packet.writeUInt16LE((1 << 4) | (3 << 6), 8);
-  packet.writeUInt16LE(label.length, 10);
-  label.copy(packet, 12);
-  const udp = createSocket("udp4");
-  await new Promise((r) => udp.send(packet, Number(process.env.TSL_UDP), "127.0.0.1", r));
-  udp.close();
-  await until("vox AFV open", async () => (await api("/api/v1/tally")).strips?.vox?.afv_open === true);
-  await page.screenshot({ path: `${out}/processing-tally.png` });
-  await page.goto(`${base}/#console`);
-  await page.locator('[data-signal="vox"].onair').waitFor({ timeout: 3000 });
-  await other.locator('[data-signal="vox"].onair').waitFor({ timeout: 3000 });
-  await page.goto(`${base}/#nmos`);
-  await page.locator("td", { hasText: "Cam 5" }).waitFor({ timeout: 3000 });
-  await page.screenshot({ path: `${out}/nmos-tally.png`, fullPage: true });
-  pass("tally: index and AFV set in the strip settings; on air over TSL: AFV open, the strip lit on both clients, the lamp listed");
+  // Tally and AFV (IS-07, Livemotion fork): input 1's tally receivers are connected to is07-fake-source by ui.sh
+  // (IS07_FAKE_PORT); AFV on in the strip settings, then Program on air at the source.
+  if (process.env.IS07_FAKE_PORT) {
+    await page.getByText("IS-07 tally of input 1").waitFor({ timeout: 5000 });
+    await page.getByLabel("Audio follows video").check();
+    await until("vox AFV on", async () => (await api("/api/v1/strips/vox")).afv?.enabled === true);
+    await fetch(`http://127.0.0.1:${process.env.IS07_FAKE_PORT}/fake/sources/Cam%201%20Program`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ value: true }),
+    });
+    await until("vox AFV open", async () => (await api("/api/v1/tally")).strips?.vox?.afv_open === true);
+    await page.screenshot({ path: `${out}/processing-tally.png` });
+    await page.goto(`${base}/#console`);
+    await page.locator('[data-signal="vox"].onair').waitFor({ timeout: 3000 });
+    await other.locator('[data-signal="vox"].onair').waitFor({ timeout: 3000 });
+    await page.goto(`${base}/#nmos`);
+    await page.locator("td .lamp.c1").first().waitFor({ timeout: 3000 });
+    await page.screenshot({ path: `${out}/nmos-tally.png`, fullPage: true });
+    pass("tally: input 1's IS-07 tally shown in the strip settings, AFV set there; Program on air: AFV open, the strip lit on both clients, input 1 lit under NMOS");
+  } else {
+    await page.getByText("None: the strip follows the IS-07 tally of its input").waitFor({ timeout: 5000 });
+    if (!(await page.getByLabel("Audio follows video").isDisabled())) throw new Error("AFV can be switched on without a tally");
+    console.log("SKIP tally on air: no IS07_FAKE_PORT (is07-kit not installed)");
+    pass("tally: none without IS-07, AFV cannot be switched on");
+  }
 
   // Control room: a monitor on main, PFL of vox from its strip, dim from the monitor card.
   await api("/api/v1/monitors", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "main", name: "Main", format: "stereo", source: { signal: "main" } }) });
@@ -600,9 +596,9 @@ try {
   await page.locator('.vue-flow__node[data-id="set-mute-1"].selected').waitFor({ timeout: 3000 });
   if (await page.locator('.vue-flow__node[data-id="const-1"].selected').count()) throw new Error("const-1 still selected");
   pass("logic: a click on a block's row selects it in the graph");
-  // Parameters are edited in the list: on air index, timer, meter threshold, snapshot recall.
+  // Parameters are edited in the list: timer, meter threshold, snapshot recall.
   const blockOf = async (type) => (await api(`/api/v1/logic/${graph.id}`)).blocks.find((x) => x.type === type);
-  for (const type of ["tally", "timer", "above", "recall"]) {
+  for (const type of ["timer", "above", "recall"]) {
     if (type === "recall") await api("/api/v1/snapshots", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ id: "logic-show", name: "Logic" }) });
     await page.getByLabel("Block type").selectOption(type);
     await page.getByRole("button", { name: "+ Block" }).click();
@@ -612,9 +608,6 @@ try {
     await page.getByLabel(label, { exact: true }).fill(value);
     await page.getByLabel(label, { exact: true }).press("Enter");
   };
-  await setField("tally-1 index", "5");
-  await until("tally index 5", async () => (await blockOf("tally"))?.index === 5);
-  await page.locator('.vue-flow__node[data-id="tally-1"]').getByText(": 5").waitFor({ timeout: 5000 });
   await setField("timer-1 ms", "500");
   await until("timer 500 ms", async () => (await blockOf("timer"))?.ms === 500);
   await page.locator('.vue-flow__node[data-id="timer-1"]').getByText("500 ms").waitFor({ timeout: 5000 });

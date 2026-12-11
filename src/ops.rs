@@ -216,7 +216,6 @@ pub fn status_json(app: &App) -> Value {
         "outputs": control.output_status(),
         "virtual_outputs": crate::vout_api::status(&control),
         "tally": {
-            "enabled": app.config.tsl_enable,
             "state": control.tally_status(),
         },
         "solo": control.solo(),
@@ -326,6 +325,16 @@ pub async fn import_show(app: &App, mut show: Value) -> Result<Value, Box<Respon
     // An export of 1.6 carries taps and outputs for 1.5.1 too: back to its own.
     if show.get("mix").is_some_and(|m| !m.is_null()) {
         crate::mix::rollback::restore(&mut show["mix"]);
+        // An older show's TSL (tally indexes, `tally` and `tsl-out` blocks)
+        // goes: the mixer has no TSL (1.7.3-lm.11).
+        let tsl = crate::mix::no_tsl::remove(&mut show["mix"]);
+        if tsl.any() {
+            tracing::info!(
+                "imported show: without TSL ({} tally indexes, {} logic blocks)",
+                tsl.tally_indexes,
+                tsl.blocks
+            );
+        }
     }
     let show: ShowFile = match serde_json::from_value(show) {
         Ok(show) => show,
@@ -664,12 +673,6 @@ async fn metrics(State(app): State<App>) -> Response {
             " {}",
             app.mediamtx.restarts.load(Ordering::Relaxed)
         )],
-    );
-    metric(
-        "tally_packets_total",
-        "counter",
-        "TSL UMD 5.0 packets received (UDP and TCP).",
-        vec![format!(" {}", control.tally.packets)],
     );
     metric(
         "tally_latency_seconds",

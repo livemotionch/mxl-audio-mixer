@@ -99,9 +99,10 @@ against a mixer on MXL, with two clients; screenshots of every tab go to
 `tests/integration/widgets.sh` serves a framing page (`tests/integration/frame.html`)
 from two local origins with `python3 -m http.server` (ports `WIDGET_TEST_PORT`,
 8198, and the next) and checks in headless Chrome that the allowed one gets the
-widget's messages and the other is refused. `tests/integration/tally.sh` sends TSL
-with `tests/integration/tsl_send.py` to ports `TSL_TEST_UDP`/`TSL_TEST_TCP` (8920,
-8921); `ui.sh` uses 8930/8931.
+widget's messages and the other is refused. `tests/integration/tally.sh` and
+`ui.sh` drive the IS-07 tally with is07-kit's `is07-fake-source` (ports
+`IS07_TEST_PORT`, 8925 and 8926; `cargo install --locked --git
+https://github.com/livemotionch/mxl-nmos --tag v0.2.0-lm.1 is07-kit`).
 
 ## Voice detection: speech for the tests
 

@@ -82,9 +82,8 @@ pub struct Control {
     node: mxl_nmos::Node,
     compiler: Compiler,
     pub analyser: crate::analysis::Analyser,
-    pub tally: crate::tally::Tally,
-    /// The IS-07 tally of the inputs (Livemotion fork): it takes precedence over
-    /// `tally` for the strips of an input whose tally receivers are activated.
+    /// The IS-07 tally of the inputs (Livemotion fork): the strips of an input
+    /// follow it.
     pub is07: crate::tally_is07::Is07Tally,
     /// Monitors heard in the browser (§10.1, B.1).
     pub streams: crate::preview::Streams,
@@ -161,10 +160,6 @@ pub struct Control {
     pub link_up: std::collections::BTreeSet<String>,
     /// Loudness of the signals logic graphs read, refreshed at the meter rate.
     logic_loudness: BTreeMap<String, crate::loudness::LoudnessValues>,
-    /// The logic editor's TSL output (`TSL_OUT_TARGET`), when configured.
-    pub tsl_out: Option<tokio::sync::watch::Sender<BTreeMap<u16, crate::tally::OutDisplay>>>,
-    /// Each `tsl-out` block's display, by graph and block.
-    tsl_displays: BTreeMap<(String, String), (u16, crate::tally::OutDisplay)>,
     /// The slave's remote link (§13): the master that holds it, takeover deny.
     pub link: crate::link::Takeover,
     /// The audio players and the pool (Livemotion fork, D333).
@@ -212,7 +207,6 @@ impl Control {
             node,
             compiler,
             analyser: crate::analysis::Analyser::new(config.block_samples as usize),
-            tally: crate::tally::Tally::default(),
             is07: crate::tally_is07::Is07Tally::default(),
             streams: crate::preview::Streams::new(config),
             max_personal: config.max_web_monitors,
@@ -251,8 +245,6 @@ impl Control {
             selection: None,
             link_up: std::collections::BTreeSet::new(),
             logic_loudness: BTreeMap::new(),
-            tsl_out: None,
-            tsl_displays: BTreeMap::new(),
             link: crate::link::Takeover::new(
                 config.link_role == crate::config::LinkRole::Slave && config.link_takeover_deny,
             ),
@@ -415,7 +407,6 @@ impl Control {
             return;
         }
         let (speech, level_db, pfl, nmos) = self.logic_inputs();
-        let on_air = self.tally.on_air_indexes();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
@@ -423,7 +414,6 @@ impl Control {
             mix: &self.mix,
             speech: &speech,
             level_db: &level_db,
-            on_air: &on_air,
             minute_of_day: Self::minute_of_day(),
             pfl: &pfl,
             loudness: &self.logic_loudness,
@@ -431,7 +421,6 @@ impl Control {
             link: &self.link_up,
             now_ms: now.as_millis() as u64,
         });
-        self.update_tsl_out();
         for a in actions {
             let text = a.act.describe();
             let mut event = serde_json::json!({
@@ -480,17 +469,6 @@ impl Control {
                     }
                 }
                 Act::Log { .. } => {}
-                Act::Tsl {
-                    index,
-                    left,
-                    right,
-                    label,
-                } => {
-                    self.tsl_displays.insert(
-                        (a.graph, a.block),
-                        (index, crate::tally::OutDisplay { left, right, label }),
-                    );
-                }
                 Act::Mute { .. }
                 | Act::Input { .. }
                 | Act::Fader { .. }
@@ -504,7 +482,6 @@ impl Control {
                 _ => {}
             }
         }
-        self.update_tsl_out();
         if !self.run_values() {
             return;
         }
@@ -715,48 +692,6 @@ impl Control {
         }
     }
 
-    /// Shutdown: the indexes the logic's TSL output has lit, emptied so the
-    /// sender switches them off too.
-    pub fn tsl_off(&mut self) -> Vec<u16> {
-        let indexes = self.tsl_displays.values().map(|(i, _)| *i).collect();
-        self.tsl_displays.clear();
-        if let Some(tx) = &self.tsl_out {
-            tx.send_replace(BTreeMap::new());
-        }
-        indexes
-    }
-
-    /// Hand the `tsl-out` displays of the running graphs to the TSL sender.
-    fn update_tsl_out(&mut self) {
-        let mix = &self.mix;
-        self.tsl_displays.retain(|(g, b), (index, _)| {
-            mix.logic_graph(g).is_some_and(|g| {
-                g.enabled
-                    && !g.dry_run
-                    && matches!(
-                        mix.logic_block_at(&g.id, b),
-                        Some(crate::mix::logic::BlockKind::TslOut { index: Some(i) }) if i == index
-                    )
-            })
-        });
-        let Some(tx) = &self.tsl_out else {
-            return;
-        };
-        let displays: BTreeMap<u16, crate::tally::OutDisplay> = self
-            .tsl_displays
-            .values()
-            .map(|(i, d)| (*i, d.clone()))
-            .collect();
-        tx.send_if_modified(|current| {
-            if *current == displays {
-                false
-            } else {
-                *current = displays;
-                true
-            }
-        });
-    }
-
     /// The control engine's tick (§8, every [`crate::auto::TICK`]): VADs,
     /// auto-levels, auto-mixes and ducks; changed gains ramp over one frame.
     pub fn auto_tick(&mut self) {
@@ -830,11 +765,10 @@ impl Control {
     }
 
     /// The tally a strip follows (and shows): its input's IS-07 tally while one
-    /// of that input's tally receivers is activated (TSL is then ignored), else
-    /// its TSL tally index, else none. The input is the first one the strip's
-    /// active input set reads.
+    /// of that input's tally receivers is activated, else none. The input is
+    /// the first one the strip's active input set reads.
     pub fn strip_tally(&self, s: &crate::mix::model::Strip) -> crate::tally_is07::TallyState {
-        crate::tally_is07::strip_tally(s, &self.is07, &self.tally)
+        crate::tally_is07::strip_tally(s, &self.is07)
     }
 
     /// The AFV target position (D340) of every strip with AFV on: 1 while its
@@ -848,13 +782,6 @@ impl Control {
                 Some((s.id.clone(), g))
             })
             .collect()
-    }
-
-    /// One TSL packet; AFV strips whose tally changed fade open or closed.
-    pub fn tally_packet(&mut self, config: &Config, packet: &[u8]) {
-        if self.tally.packet(config, packet) {
-            self.apply_afv();
-        }
     }
 
     /// A change of an IS-07 tally receiver (`key`, its state from the events
@@ -948,9 +875,9 @@ impl Control {
             .collect()
     }
 
-    /// Per strip with a tally (IS-07 or a TSL index): its tally index, on air,
-    /// preview, AFV and open, and `tally_state`; per input with an activated
-    /// IS-07 tally receiver its `tally_state`.
+    /// Per strip with a tally (IS-07): its input, on air, preview, AFV and
+    /// open, and `tally_state`; per input with an activated IS-07 tally
+    /// receiver its `tally_state`.
     pub fn tally_status(&self) -> serde_json::Value {
         let strips: serde_json::Map<String, serde_json::Value> = self
             .mix
@@ -964,7 +891,6 @@ impl Control {
                 Some((
                     s.id.clone(),
                     serde_json::json!({
-                        "index": s.tally_index,
                         "input": crate::tally_is07::strip_input(s),
                         "on_air": t.program,
                         "preview": t.preview,
@@ -982,9 +908,6 @@ impl Control {
             .map(|(i, t)| (i.to_string(), serde_json::json!({ "tally_state": t })))
             .collect();
         serde_json::json!({
-            "packets": self.tally.packets,
-            "errors": self.tally.errors,
-            "last_packet_age_s": self.tally.last_packet_age_s(),
             "strips": strips,
             "inputs": inputs,
         })
@@ -1772,18 +1695,16 @@ impl Control {
                 .collect(),
             solo: self.compiler.solo.clone(),
             listen_back: self.compiler.listen_back.clone(),
-            tsl: self.tally.lamps(),
             players_index,
             players,
         }
     }
 
     /// A standby before it takes the show over: the monitoring state the plan
-    /// is compiled with, the TSL lamps.
+    /// is compiled with.
     pub fn handover_prepare(&mut self, live: &crate::handover::Live) {
         self.compiler.solo = live.solo.clone();
         self.compiler.listen_back = live.listen_back.clone();
-        self.tally.restore(live.tsl.clone());
         self.players.reread_pool(&self.mix);
     }
 
